@@ -508,9 +508,10 @@ mod tests {
         for step in 0..5 {
             let mut v = vec![0.0f64; n];
             let mut n2 = 0.0;
-            for i in 0..n {
-                let x = ((i as f64 * 1.37 + step as f64 * 2.91).sin()) + 0.1 * ((i + step) as f64).cos();
-                v[i] = x;
+            for (i, vi) in v.iter_mut().enumerate() {
+                let x = ((i as f64 * 1.37 + step as f64 * 2.91).sin())
+                    + 0.1 * ((i + step) as f64).cos();
+                *vi = x;
                 n2 += x * x;
             }
             let beta = 2.0 / n2;

@@ -1261,18 +1261,14 @@ fn compute_diatomic_pair(
         let mut ww = [0.0f64; 2025];
         #[cfg(feature = "versor")]
         {
-            crate::integrals::d_orbitals::tx_rotatd_versor(
-                norb_a, norb_b, &rep, &rot_d, &mut ww,
-            );
+            crate::integrals::d_orbitals::tx_rotatd_versor(norb_a, norb_b, &rep, &rot_d, &mut ww);
         }
         #[cfg(not(feature = "versor"))]
         {
             let mut logv = [[false; 45]; 45];
             let mut v = [[0.0f64; 45]; 45];
             crate::integrals::d_orbitals::tx(norb_a, norb_b, &rep, &mut logv, &mut v, &rot_d);
-            crate::integrals::d_orbitals::rotatd_step2(
-                norb_a, norb_b, &v, &logv, &rot_d, &mut ww,
-            );
+            crate::integrals::d_orbitals::rotatd_step2(norb_a, norb_b, &v, &logv, &rot_d, &mut ww);
         }
 
         if model.use_feathering() {

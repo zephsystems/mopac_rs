@@ -30,6 +30,31 @@ Every single module, parameter table, and integral calculation is empirically ve
 
 ---
 
+## Quantum Born-Oppenheimer MD (`mopac_core::md`) — Live Electronic Polarization & Reactive Chemistry
+
+Starting in **`v0.3.0`**, `mopac_core::md` provides production Born-Oppenheimer Molecular Dynamics (`PM6-D3H4`, True-SoA ALPB & regularized $\mathcal{Cl}(4,1)$ COSMO solvation, analytical $\mathrm{Cl}(3,0)$ rotor `dcart` gradients, `NvtCsvr` canonical thermostat, `XlBomdK3` / `--features ml-guess` density predictors, automatic $O(N)$ `SP2 BCSR` crossover, and native Mol\* `.dcd`/`.mvs` + OVITO `.extxyz` exports).
+
+<p align="center">
+  <img src="assets/oxytocin_fase3_qcharge_movie.gif" alt="Oxytocin 1.0 ps Quantum BOMD — Real-Time Mulliken Charge Dynamics" width="760">
+</p>
+
+<p align="center">
+  <img src="assets/oxytocin_fase3_quantum_render.png" alt="Oxytocin 1.0 ps Quantum BOMD 4-Panel Analysis vs xtb and Classical Force Fields" width="900">
+</p>
+
+### Physics & Throughput Benchmark vs. `xtb` and `GROMACS 2026.3` (`AMBER99SB-ILDN`)
+
+Measured on Linux `x86_64` (AMD Ryzen 7 170, 8 threads, `dt = 0.5 fs`, `300 K`):
+
+| Physical Test Event | `GROMACS 2026.3` (`amber99sb-ildn`) | `xtb v6.8.0` (`GFN2-xTB`) | `mopac_rs v0.3.0` (`PM6-D3H4`, Pure Rust) |
+| :--- | :--- | :--- | :--- |
+| **Oxytocin 1.0 ps** (`136` at., `353` orb., S–S bridge) | `0.023 ms/step`; static charges (`Δq = 0.000 e`); dipole `28.27 ± 2.10 D` | `87.59 ms/step` (`GFN2 + MKL`) | **`62.35 ms/step`** steady (`74.78 ms` unthrottled ALPB Fase 3, faster than `xtb`); dynamic **`Δq(S1) = 0.456 e`**, **`Δq(S6) = 0.307 e`** (COSMO: `Δq = 0.321 / 0.212 e`, dipole `30.44 ± 6.63 D`) |
+| **Asp–His Salt Bridge Proton Jump** (`54` at., `138` orb.) | `0.019 ms/step`; **impossible** — harmonic N–H bond locks proton at `1.035 Å` (`[0.992, 1.082] Å`) | — | **`12.95 ms/step`**; **spontaneous proton transfer at `t = 9.0 fs`** (`d(N–H): 1.042 -> 2.119 Å`, `d(O–H): 1.645 -> 0.910 Å`, Wiberg **`B(N–H): 0.7265 -> 0.0134`**, **`B(O–H): 0.1040 -> 0.8234`**) |
+| **Crambin `1CRN`** (`642` at., `1,653` orb., 3 S–S bridges) | `0.063 ms/step`; `RMSD = 0.650 Å`; `Δq(SG) = 0.000 e` | `4,615.6 ms/step` MD (vac, `shake=0`) | **`2,039.5 ms/step`** vac (**`2.26×` faster than `xtb`**) / `2,578.4 ms/step` COSMO; `Δq(SG) = 0.0230 e` in `5 fs` |
+| **Linear-Scaling SP2 BCSR** (`Ala_90` `2,256` orb. / `Ala_180` `4,506` orb.) | — | — | Automatic crossover (`>= 1,500` `sp` / `>= 2,000` `d`-orb): **`2.10×`** (`S4`) to **`13.58×`** (`S5`) solver speedup vs `faer` EVD (`|ΔE|/at <= 1.35e-9 kcal/mol`) |
+
+---
+
 ## Architectural Pillars
 
 * **Data-Oriented Memory Layout (SoA):** Contiguous, 64-byte cache-line aligned Struct of Arrays (`MolecularBatch`) eliminating pointer-chasing and non-contiguous matrix indexing.
@@ -327,6 +352,9 @@ Detailed mathematical derivations, Fortran audits, and GPU specifications:
 - [**Volumetric Interoperability (Mol*, PDB B-Factors & Gaussian Cubes)**](explanations/06_VOLUMETRIC_INTEROP_CUBE_PDB_MOLSTAR_AUDIT.md)
 - [**Hardware Acceleration & Performance Audit (AVX2 vs Vulkan)**](explanations/07_MOPAC_RS_HARDWARE_ACCELERATION_AND_PERFORMANCE_AUDIT.md)
 - [**v0.2.0 Architectural Remediation, Performance Engine & Precision Audit**](explanations/08_V020_ARCHITECTURAL_REMEDIATION_AND_PERFORMANCE_ENGINE.md)
+- [**Cl(3,0) Rotor Basis Crossover Audit with `versorc-math`**](explanations/09_VERSORC_MATH_CROSSOVER_AUDIT.md)
+- [**Full BOMD + Hybrid `faer`/SP2 Pipeline Summary & Reproducibility Guide**](explanations/10_BOMD_AND_SP2_PIPELINE_SUMMARY.md)
+- [**Comparative Quantum vs. Classical Benchmark (`GROMACS 2026.3`, `xtb`, `mopac_rs`)**](explanations/11_GROMACS_VS_QUANTUM_BENCHMARK.md)
 
 ---
 
@@ -340,7 +368,7 @@ If you use `mopac_rs` in your academic research, benchmarks, or software, please
   title = {{MOPAC\_RS: Modern High-Performance Semi-Empirical Quantum Chemistry Engine in Rust}},
   year = {2026},
   publisher = {Zenodo},
-  version = {0.2.0},
+  version = {0.3.0},
   doi = {10.5281/zenodo.22731253},
   url = {https://github.com/zephsystems/mopac_rs}
 }

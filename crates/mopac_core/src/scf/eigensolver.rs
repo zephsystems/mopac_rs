@@ -36,7 +36,8 @@ fn diagonalize_faer_self_adjoint(
         let base = col * work.cols;
         work.data[base..base + n].fill(0.0);
     }
-    let u_col = MatMut::from_column_major_slice_with_stride_mut(&mut work.data[..], n, n, work.cols);
+    let u_col =
+        MatMut::from_column_major_slice_with_stride_mut(&mut work.data[..], n, n, work.cols);
     let s_mut = DiagMut::from_slice_mut(&mut eigenvalues[..n]);
 
     let req = self_adjoint_evd_scratch::<f64>(n, ComputeEigenvectors::Yes, par, Default::default());

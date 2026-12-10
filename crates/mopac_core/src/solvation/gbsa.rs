@@ -496,7 +496,12 @@ mod tests {
             }
         }
         // Verify C^1 continuity right across piecewise overlap junctions (O(h) jump in L'' => err < 1e-6)
-        let junctions = [(1.11, 1.6416, 0.5316), (1.11, 1.6416, 2.7516), (1.71, 0.9435, 0.7665), (1.71, 0.9435, 2.6535)];
+        let junctions = [
+            (1.11, 1.6416, 0.5316),
+            (1.11, 1.6416, 2.7516),
+            (1.71, 0.9435, 0.7665),
+            (1.71, 0.9435, 2.6535),
+        ];
         for &(u_i, s_j, r) in &junctions {
             let (_, an) = hct_descreening_and_deriv(r, u_i, s_j);
             let (lp, _) = hct_descreening_and_deriv(r + h, u_i, s_j);
@@ -534,12 +539,14 @@ mod tests {
             gbsa: Some(GbsaParams::alpb_water()),
             ..Default::default()
         };
-        let (res, _, gbsa_opt) = run_rhf_scf_with_options_and_solvation(&batch, &model, &mut ws, &opts);
+        let (res, _, gbsa_opt) =
+            run_rhf_scf_with_options_and_solvation(&batch, &model, &mut ws, &opts);
         assert!(res.converged, "ALPB SCF failed to converge");
         let gbsa = gbsa_opt.expect("GbsaState missing");
 
         // Compare full SCF+ALPB analytical gradient vs central finite difference of total_energy_ev
-        let mut grad_ws = crate::gradients::nuclear_gradients::GradientWorkspace::allocate(batch.norbs);
+        let mut grad_ws =
+            crate::gradients::nuclear_gradients::GradientWorkspace::allocate(batch.norbs);
         let mut g_an = vec![[0.0; 3]; batch.natoms];
         let mut batch_mut = batch.clone();
         crate::gradients::nuclear_gradients::compute_cartesian_gradients_with_solvation(
@@ -566,8 +573,10 @@ mod tests {
                 let bm = MolecularBatch::new_for_model(z.clone(), &cm, &model);
                 let mut wsp = ScfWorkspace::allocate(bp.norbs);
                 let mut wsm = ScfWorkspace::allocate(bm.norbs);
-                let (rp, _, _) = run_rhf_scf_with_options_and_solvation(&bp, &model, &mut wsp, &opts);
-                let (rm, _, _) = run_rhf_scf_with_options_and_solvation(&bm, &model, &mut wsm, &opts);
+                let (rp, _, _) =
+                    run_rhf_scf_with_options_and_solvation(&bp, &model, &mut wsp, &opts);
+                let (rm, _, _) =
+                    run_rhf_scf_with_options_and_solvation(&bm, &model, &mut wsm, &opts);
                 let fd = (rp.total_energy_ev - rm.total_energy_ev) / (2.0 * h);
                 max_err = max_err.max((g_an[a][c] - fd).abs());
             }

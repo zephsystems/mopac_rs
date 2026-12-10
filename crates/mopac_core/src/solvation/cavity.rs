@@ -558,9 +558,10 @@ impl CosmoCavity {
 
                 #[cfg(feature = "versor")]
                 {
-                    if let Some(c12) =
-                        versorc_math::CgaSphere64::intersect_sphere(&sas_spheres[ia], &sas_spheres[ib])
-                    {
+                    if let Some(c12) = versorc_math::CgaSphere64::intersect_sphere(
+                        &sas_spheres[ia],
+                        &sas_spheres[ib],
+                    ) {
                         for &ic in &lipa[ia] {
                             if ic == ib {
                                 continue;
@@ -618,9 +619,9 @@ impl CosmoCavity {
                                         let sp_tri = (ee[0][0] - ee[2][0]) * (ee[1][0] - ee[2][0])
                                             + (ee[0][1] - ee[2][1]) * (ee[1][0] - ee[2][1])
                                             + (ee[0][2] - ee[2][2]) * (ee[1][2] - ee[2][2]);
-                                        let tar =
-                                            0.8 * (dac * dbc - sp_tri * sp_tri).max(0.0).sqrt()
-                                                / 12.0;
+                                        let tar = 0.8
+                                            * (dac * dbc - sp_tri * sp_tri).max(0.0).sqrt()
+                                            / 12.0;
                                         tarset.push(tar);
                                     }
                                 }
@@ -1123,7 +1124,9 @@ mod tests {
         let co2_cav = CosmoCavity::construct(&MolecularBatch::new(co2_z, &co2_coords), 1.3);
         assert!(co2_cav.num_segments() > 20);
         assert!(co2_cav.total_area_angstrom2.is_finite() && co2_cav.total_area_angstrom2 > 30.0);
-        assert!(co2_cav.total_volume_angstrom3.is_finite() && co2_cav.total_volume_angstrom3 > 15.0);
+        assert!(
+            co2_cav.total_volume_angstrom3.is_finite() && co2_cav.total_volume_angstrom3 > 15.0
+        );
 
         // 2. Benzene (12 atoms, planar symmetry)
         let mut benz_z = Vec::with_capacity(12);
@@ -1140,9 +1143,7 @@ mod tests {
         }
         let benz_cav = CosmoCavity::construct(&MolecularBatch::new(benz_z, &benz_coords), 1.3);
         assert!(benz_cav.num_segments() > 100);
-        assert!(
-            benz_cav.total_area_angstrom2.is_finite() && benz_cav.total_area_angstrom2 > 100.0
-        );
+        assert!(benz_cav.total_area_angstrom2.is_finite() && benz_cav.total_area_angstrom2 > 100.0);
         assert!(
             benz_cav.total_volume_angstrom3.is_finite() && benz_cav.total_volume_angstrom3 > 50.0,
             "unexpected benzene volume: {}",

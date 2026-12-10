@@ -5,6 +5,29 @@ All notable changes to `mopac_rs` and `mopac-py` will be documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-10
+
+### Added
+- **Born-Oppenheimer Molecular Dynamics Engine (`mopac_core::md`)**:
+  - Full canonical and microcanonical BOMD engine (`run_bomd`, `run_bomd_with_callback`, `run_bomd_with_predictor`) with Velocity-Verlet propagation, deterministic `ChaCha8Rng` Bussi–Donadio–Parrinello velocity-rescaling thermostat (`DrcEnsemble::NvtCsvr`), COM linear/angular momentum removal, and optional harmonic spherical confining wall (`SphericalWall`).
+  - Extended-Lagrangian density extrapolation (`XlBomdPredictor`, `DensityExtrapolation::XlBomdK3` + McWeeny purification via `faer` GEMM) and optional equivariant local-frame neural initial-guess predictor (`LocalNeuralPredictor`, `--features ml-guess`).
+- **True-SoA ALPB / GBSA Smooth Implicit Solvation (`mopac_core::solvation::gbsa`)**:
+  - Analytical HCT-descreened Born radii (`GbsaParams`, `GbsaState`) with smooth analytical nuclear gradients verified against finite differences.
+- **Analytical $\mathrm{Cl}(3,0)$ Rotor Local-Frame `dcart` Gradients (`mopac_core::gradients::local_cl3_dcart`)**:
+  - Transforms pair density subblocks $(P_{AA}, P_{BB}, P_{AB})$ into the canonical $+z$ diatomic frame using $\mathrm{Cl}(3,0)$ rotors (`versorc-math`), evaluating 2-point radial derivatives and exact analytical transverse gradients via $\mathfrak{so}(3) \cong \mathrm{Cl}_2(3,0)$ commutators (`7.89e-7 kcal/(mol·Å)` max error vs 6-point numerical reference).
+- **Automatic Two-Regime SCF Solver (`faer` EVD + $O(N)$ `SP2 BCSR`)**:
+  - Added `ScfOptions::sp2_crossover_orbs` (default `1500`; automatically raised to `>= 2000` when `d`-orbital atoms such as sulfur are present) and `ScfOptions::sp2_block_tol` (default `1e-8`), dispatching large gapped systems under `--features versor` to 64-byte aligned block-sparse Niklasson SP2 (`versorc_math::sp2::sp2_purify_bcsr_into`).
+  - Added persistent `ScfWorkspace::sp2_latched_off` small-gap circuit breaker preserved across `reset_for_new_geometry` MD steps and cleared on full `reset()`, preventing repeated SP2 retries on collapsed-gap globular proteins (e.g. Crambin `1CRN` COSMO reduced from `9,280.8` to `2,578.4 ms/step`).
+- **Synchronized Trajectory & MolViewSpec Exports (`mopac_core::export::trajectory`, `mvs`)**:
+  - Added CHARMM v24 binary `DcdWriter`, 5-column `ExtendedXyzWriter` (`Element X Y Z Q_mulliken` for OVITO), and `export_mvs_trajectory_scene` generating MolViewSpec v1.8 JSON scenes linking topology `.pdb` + `.dcd` with translucent `cartoon` polymers and `ball_and_stick` active-site focus.
+- **Benchmarks, Visual Assets & Technical Audits**:
+  - Added `tests/sp2_crossover_parity.rs`, `tests/bomd_phase1_gate.rs`, `examples/quantum_vs_gromacs_bench.rs`, visual assets in `assets/` (`oxytocin_fase3_qcharge_movie.gif`, `oxytocin_fase3_quantum_render.png`), and technical documentation `explanations/09`–`11`.
+
+### Changed
+- **Regularized $\mathcal{Cl}(4,1)$ COSMO Cavity & Gradients (`solvation/cavity.rs`, `solvation/cosmo.rs`)**:
+  - Added $\mathcal{Cl}(4,1)$ conformal sphere intersections (`CgaSphere64`, `CgaPoint64` under `--features versor`) and finite-area Gaussian softening $\sigma_{fk,fl}^2 = (a_{fk}+a_{fl})/(2 f_{\text{diagr}}^2)$ with exact analytical derivatives, eliminating the $1/r^3$ segment-segment singularity (reducing Alanine COSMO NVE drift $30\times$).
+- **Workspace Version Bump to `0.3.0`**: Updated `Cargo.toml`, crate manifests, `CITATION.cff`, Debian/AUR packaging metadata, `README.md`, and `RELEASE_DRAFT.md`.
+
 ## [0.2.0] - 2026-11-18
 
 ### Added

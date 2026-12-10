@@ -33,9 +33,7 @@ pub use ml_guess::{
     compute_pair_descriptor, extract_local_density_samples, rotate_global_block_to_local,
     rotate_local_block_to_global,
 };
-pub use predictor::{
-    DensityExtrapolation, DensityPredictor, XlBomdPredictor, mcweeny_purify_into,
-};
+pub use predictor::{DensityExtrapolation, DensityPredictor, XlBomdPredictor, mcweeny_purify_into};
 pub use thermostat::{
     apply_berendsen_thermostat, apply_csvr_thermostat, compute_com_and_inertia,
     compute_com_momentum_norm, compute_kinetic_energy, initialize_velocities, is_linear_geometry,

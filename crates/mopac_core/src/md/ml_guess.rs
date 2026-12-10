@@ -21,7 +21,9 @@
 //!     XL-BOMD propagates only the ultra-smooth residual $R(t) = P^{\text{SCF}}(t) - P_{\text{ML}}(\mathbf{r}_t)$
 //!     (preserving the exact long-range tail $r \ge R_c$ and time-reversibility).
 
-use crate::md::predictor::{DensityExtrapolation, DensityPredictor, XlBomdPredictor, mcweeny_purify_into};
+use crate::md::predictor::{
+    DensityExtrapolation, DensityPredictor, XlBomdPredictor, mcweeny_purify_into,
+};
 use crate::types::{AlignedMatrix, MolecularBatch, ScfWorkspace};
 use rayon::prelude::*;
 use std::io::{self, ErrorKind};
@@ -449,7 +451,11 @@ impl OrbitalFrame {
         if n1 < 1e-12 {
             return Self::IDENTITY;
         }
-        let uz = [primary_dir[0] / n1, primary_dir[1] / n1, primary_dir[2] / n1];
+        let uz = [
+            primary_dir[0] / n1,
+            primary_dir[1] / n1,
+            primary_dir[2] / n1,
+        ];
 
         let r_tilt = Cl3Rotor::align_z_to_unit_vec(uz[0], uz[1], uz[2]);
         let [t1, t2, _t3] = r_tilt.to_basis_vectors();
@@ -504,7 +510,11 @@ impl OrbitalFrame {
         if n1 < 1e-12 {
             return Self::IDENTITY;
         }
-        let z = [primary_dir[0] / n1, primary_dir[1] / n1, primary_dir[2] / n1];
+        let z = [
+            primary_dir[0] / n1,
+            primary_dir[1] / n1,
+            primary_dir[2] / n1,
+        ];
 
         let dot = secondary_ref[0] * z[0] + secondary_ref[1] * z[1] + secondary_ref[2] * z[2];
         let mut x = [
@@ -709,10 +719,10 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 #[inline]
 fn species_channel(z: u8) -> usize {
     match z {
-        1 => 0,      // H
-        6 => 1,      // C
-        7 | 8 => 2,  // N, O
-        _ => 3,      // S and heavier elements
+        1 => 0,     // H
+        6 => 1,     // C
+        7 | 8 => 2, // N, O
+        _ => 3,     // S and heavier elements
     }
 }
 
@@ -1277,14 +1287,12 @@ impl LocalNeuralPredictor {
             ));
         }
         let residual_xl = match mode {
-            NeuralGuessMode::ResidualXlK3 => Some(XlBomdPredictor::new(
-                DensityExtrapolation::XlBomdK3,
-                0,
-            )),
-            NeuralGuessMode::ResidualXlK5 => Some(XlBomdPredictor::new(
-                DensityExtrapolation::XlBomdK5,
-                0,
-            )),
+            NeuralGuessMode::ResidualXlK3 => {
+                Some(XlBomdPredictor::new(DensityExtrapolation::XlBomdK3, 0))
+            }
+            NeuralGuessMode::ResidualXlK5 => {
+                Some(XlBomdPredictor::new(DensityExtrapolation::XlBomdK5, 0))
+            }
             NeuralGuessMode::Direct | NeuralGuessMode::ResidualWarm => None,
         };
         Ok(Self {
@@ -1480,7 +1488,11 @@ impl LocalNeuralPredictor {
                     let r2 = dx * dx + dy * dy + dz * dz;
                     let r_ab = r2.sqrt();
                     let fc_ab = smooth_cutoff(r_ab, rc);
-                    let inv_r3 = if r_ab > 1e-12 { fc_ab / (r2 * r_ab) } else { 0.0 };
+                    let inv_r3 = if r_ab > 1e-12 {
+                        fc_ab / (r2 * r_ab)
+                    } else {
+                        0.0
+                    };
                     let za_u8 = batch.atomic_numbers[a];
                     let zb_u8 = batch.atomic_numbers[b];
                     let za_w = (za_u8 as f64) + 0.5;
@@ -1546,22 +1558,38 @@ impl LocalNeuralPredictor {
                     }
 
                     let h_a_cart = if zb_u8 == 1 {
-                        [h_sum[a][0] - inv_r3 * dx, h_sum[a][1] - inv_r3 * dy, h_sum[a][2] - inv_r3 * dz]
+                        [
+                            h_sum[a][0] - inv_r3 * dx,
+                            h_sum[a][1] - inv_r3 * dy,
+                            h_sum[a][2] - inv_r3 * dz,
+                        ]
                     } else {
                         h_sum[a]
                     };
                     let hv_a_cart = if zb_u8 != 1 {
-                        [hv_sum[a][0] - inv_r3 * dx, hv_sum[a][1] - inv_r3 * dy, hv_sum[a][2] - inv_r3 * dz]
+                        [
+                            hv_sum[a][0] - inv_r3 * dx,
+                            hv_sum[a][1] - inv_r3 * dy,
+                            hv_sum[a][2] - inv_r3 * dz,
+                        ]
                     } else {
                         hv_sum[a]
                     };
                     let h_b_cart = if za_u8 == 1 {
-                        [h_sum[b][0] + inv_r3 * dx, h_sum[b][1] + inv_r3 * dy, h_sum[b][2] + inv_r3 * dz]
+                        [
+                            h_sum[b][0] + inv_r3 * dx,
+                            h_sum[b][1] + inv_r3 * dy,
+                            h_sum[b][2] + inv_r3 * dz,
+                        ]
                     } else {
                         h_sum[b]
                     };
                     let hv_b_cart = if za_u8 != 1 {
-                        [hv_sum[b][0] + inv_r3 * dx, hv_sum[b][1] + inv_r3 * dy, hv_sum[b][2] + inv_r3 * dz]
+                        [
+                            hv_sum[b][0] + inv_r3 * dx,
+                            hv_sum[b][1] + inv_r3 * dy,
+                            hv_sum[b][2] + inv_r3 * dz,
+                        ]
                     } else {
                         hv_sum[b]
                     };
@@ -1784,7 +1812,10 @@ mod tests {
             .zip(out_f32.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f64, f64::max);
-        assert!(max_err < 1e-6, "f32 roundtrip error too large: {max_err:.3e}");
+        assert!(
+            max_err < 1e-6,
+            "f32 roundtrip error too large: {max_err:.3e}"
+        );
     }
 
     #[test]

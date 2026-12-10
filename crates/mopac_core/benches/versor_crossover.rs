@@ -83,7 +83,9 @@ fn bench_batch_1024_pairs(c: &mut Criterion) {
     let n = 1024usize;
     let dx: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.13).sin() * 2.5).collect();
     let dy: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.29).cos() * 2.1).collect();
-    let dz: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.41).sin() * 1.9 + 0.1).collect();
+    let dz: Vec<f64> = (0..n)
+        .map(|i| ((i as f64) * 0.41).sin() * 1.9 + 0.1)
+        .collect();
     let r: Vec<f64> = (0..n)
         .map(|i| (dx[i] * dx[i] + dy[i] * dy[i] + dz[i] * dz[i]).sqrt())
         .collect();
@@ -288,9 +290,15 @@ fn bench_rotatd_phases(c: &mut Criterion) {
 
     // Regimen 2: lote contiguo SoA (256 pares d-d completos, Fase A+B+C)
     let n = 256usize;
-    let dx: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.13).sin() * 2.0 + 0.3).collect();
-    let dy: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.29).cos() * 1.8 - 0.2).collect();
-    let dz: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.41).sin() * 1.6 + 0.5).collect();
+    let dx: Vec<f64> = (0..n)
+        .map(|i| ((i as f64) * 0.13).sin() * 2.0 + 0.3)
+        .collect();
+    let dy: Vec<f64> = (0..n)
+        .map(|i| ((i as f64) * 0.29).cos() * 1.8 - 0.2)
+        .collect();
+    let dz: Vec<f64> = (0..n)
+        .map(|i| ((i as f64) * 0.41).sin() * 1.6 + 0.5)
+        .collect();
     let rs: Vec<f64> = (0..n)
         .map(|i| (dx[i] * dx[i] + dy[i] * dy[i] + dz[i] * dz[i]).sqrt())
         .collect();
@@ -381,10 +389,10 @@ fn bench_rotatd_phases(c: &mut Criterion) {
                     &mut cores,
                     true,
                 );
-                for lane in 0..4 {
+                for (lane, rep_lane) in reps.iter().enumerate() {
                     let idx = base + lane;
                     let rot_i = DOrbitalRotation3D::new_versor(dx[idx], dy[idx], dz[idx], rs[idx]);
-                    tx_rotatd_versor(9, 9, &reps[lane], &rot_i, &mut ww);
+                    tx_rotatd_versor(9, 9, rep_lane, &rot_i, &mut ww);
                     sum += ww[0] + ww[2024];
                 }
             }

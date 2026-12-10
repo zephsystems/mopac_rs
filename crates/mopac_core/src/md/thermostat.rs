@@ -4,9 +4,7 @@
 //! Licensed under the Apache License, Version 2.0 (the "License").
 
 use crate::constants::codata2018::EV_TO_KCAL_MOL;
-use crate::md::engine::{
-    AMU_VEL_SQ_TO_EV, BOLTZMANN_EV_K, DrcWorkspace, InitialVelocities,
-};
+use crate::md::engine::{AMU_VEL_SQ_TO_EV, BOLTZMANN_EV_K, DrcWorkspace, InitialVelocities};
 use crate::types::MolecularBatch;
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
@@ -35,9 +33,8 @@ pub fn apply_csvr_thermostat(
     let s_chi2 = sample_chi_squared(n_dof.saturating_sub(1), rng);
 
     let sigma_term = (1.0 - c) * (k_bar / nf);
-    let k_new = c * k_cur
-        + sigma_term * (r1 * r1 + s_chi2)
-        + 2.0 * r1 * (c * k_cur * sigma_term).sqrt();
+    let k_new =
+        c * k_cur + sigma_term * (r1 * r1 + s_chi2) + 2.0 * r1 * (c * k_cur * sigma_term).sqrt();
     if k_new > 0.0 {
         let alpha = (k_new / k_cur).sqrt();
         for v in drc_ws.velocities.iter_mut().take(natoms) {
@@ -151,7 +148,10 @@ pub fn is_linear_geometry(batch: &MolecularBatch, masses: &[f64]) -> bool {
 }
 
 /// Compute center of mass and $3 \times 3$ inertia tensor about the center of mass.
-pub fn compute_com_and_inertia(batch: &MolecularBatch, masses: &[f64]) -> ([f64; 3], [[f64; 3]; 3]) {
+pub fn compute_com_and_inertia(
+    batch: &MolecularBatch,
+    masses: &[f64],
+) -> ([f64; 3], [[f64; 3]; 3]) {
     let natoms = batch.natoms;
     let mut total_mass = 0.0;
     let mut r_cm = [0.0; 3];
@@ -247,7 +247,11 @@ pub fn remove_angular_momentum(batch: &MolecularBatch, drc_ws: &mut DrcWorkspace
         // Linear molecule: project L onto the two degenerate transverse axes (I_perp = trace / 2)
         let i_perp = 0.5 * (inertia[0][0] + inertia[1][1] + inertia[2][2]);
         if i_perp > 1e-12 {
-            [ang_mom[0] / i_perp, ang_mom[1] / i_perp, ang_mom[2] / i_perp]
+            [
+                ang_mom[0] / i_perp,
+                ang_mom[1] / i_perp,
+                ang_mom[2] / i_perp,
+            ]
         } else {
             return;
         }

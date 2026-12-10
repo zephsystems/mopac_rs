@@ -849,7 +849,8 @@ mod tests {
         use crate::parameters::pm6::Pm6Model;
         use crate::parameters::pm7::Pm7Model;
 
-        let cases: Vec<(&str, Vec<u8>, Vec<[f64; 3]>, Box<dyn ParameterModel>)> = vec![
+        type GradParityCase<'a> = (&'a str, Vec<u8>, Vec<[f64; 3]>, Box<dyn ParameterModel>);
+        let cases: Vec<GradParityCase<'_>> = vec![
             (
                 "H2O_PM6_tilted",
                 vec![8, 1, 1],
@@ -878,7 +879,7 @@ mod tests {
                 vec![16, 6, 1, 1, 1, 1],
                 vec![
                     [0.0, 0.0, 1.82],
-                    [0.0, 0.0, 0.0], // S -> C strictly antiparallel u_z = -1
+                    [0.0, 0.0, 0.0],   // S -> C strictly antiparallel u_z = -1
                     [1.33, 0.0, 1.82], // S -> H strictly planar dz = 0
                     [0.98, 0.31, -0.39],
                     [-0.51, 0.89, -0.39],
@@ -1006,10 +1007,7 @@ mod tests {
             }
             println!(
                 "[Cl3 dcart parity] {name:<34} vs_6pt(1e-4)={:.3e} | vs_exact(Rich)={:.3e} | 6pt(1e-4)_err={:.3e} kcal/(mol*A) (worst atom={worst_atom} Z={} comp={worst_comp})",
-                max_err_1e4,
-                max_err_rich,
-                max_ref_1e4_err,
-                z[worst_atom],
+                max_err_1e4, max_err_rich, max_ref_1e4_err, z[worst_atom],
             );
             assert!(
                 max_err_rich < 1e-6,

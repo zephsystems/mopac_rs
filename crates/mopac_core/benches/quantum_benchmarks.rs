@@ -172,7 +172,9 @@ fn bench_cosmo_gradients(c: &mut Criterion) {
 
 fn bench_cosmo_cavity_aspirin(c: &mut Criterion) {
     use mopac_core::solvation::cavity::CosmoCavity;
-    let z = vec![6, 6, 6, 6, 6, 6, 6, 8, 8, 8, 6, 8, 6, 1, 1, 1, 1, 1, 1, 1, 1];
+    let z = vec![
+        6, 6, 6, 6, 6, 6, 6, 8, 8, 8, 6, 8, 6, 1, 1, 1, 1, 1, 1, 1, 1,
+    ];
     let coords = vec![
         [1.196, 0.231, -0.015],
         [0.273, 1.275, 0.032],

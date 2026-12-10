@@ -34,19 +34,19 @@ fn alanine_geometry() -> (Vec<u8>, Vec<[f64; 3]>) {
     (
         vec![6, 6, 8, 8, 7, 6, 1, 1, 1, 1, 1, 1, 1],
         vec![
-            [0.0000, 0.0000, 0.0000],   // C_alpha
-            [1.5200, 0.0000, 0.0000],   // C_carboxyl
-            [2.1500, 1.0400, 0.0000],   // O_carbonyl
-            [2.1200, -1.2100, 0.0000],  // O_hydroxyl
-            [-0.5200, 1.3600, 0.0000],  // N_amino
-            [-0.5200, -0.7600, 1.2200], // C_methyl
+            [0.0000, 0.0000, 0.0000],    // C_alpha
+            [1.5200, 0.0000, 0.0000],    // C_carboxyl
+            [2.1500, 1.0400, 0.0000],    // O_carbonyl
+            [2.1200, -1.2100, 0.0000],   // O_hydroxyl
+            [-0.5200, 1.3600, 0.0000],   // N_amino
+            [-0.5200, -0.7600, 1.2200],  // C_methyl
             [-0.3600, -0.5200, -0.8900], // H_alpha
-            [3.0800, -1.1200, 0.0000],  // H_hydroxyl
-            [-0.1800, 1.8800, 0.8000],  // H_amino1
-            [-0.1800, 1.8800, -0.8000], // H_amino2
-            [-0.1600, -1.7900, 1.2200], // H_methyl1
-            [-1.6100, -0.7600, 1.2200], // H_methyl2
-            [-0.1600, -0.2600, 2.1200], // H_methyl3
+            [3.0800, -1.1200, 0.0000],   // H_hydroxyl
+            [-0.1800, 1.8800, 0.8000],   // H_amino1
+            [-0.1800, 1.8800, -0.8000],  // H_amino2
+            [-0.1600, -1.7900, 1.2200],  // H_methyl1
+            [-1.6100, -0.7600, 1.2200],  // H_methyl2
+            [-0.1600, -0.2600, 2.1200],  // H_methyl3
         ],
     )
 }
@@ -87,7 +87,8 @@ fn relax_geometry(z: Vec<u8>, coords: Vec<[f64; 3]>, model: &Pm6Model) -> Molecu
 #[test]
 fn test_phase1_bomd_nve_gate_water_alanine_and_dmds() {
     let model = Pm6Model;
-    let systems: [(&str, (Vec<u8>, Vec<[f64; 3]>)); 3] = [
+    type GeomSystem<'a> = (&'a str, (Vec<u8>, Vec<[f64; 3]>));
+    let systems: [GeomSystem<'_>; 3] = [
         ("H2O", water_geometry()),
         ("Alanine", alanine_geometry()),
         ("CH3-S-S-CH3", dmds_geometry()),
@@ -151,7 +152,12 @@ fn test_phase1_bomd_nve_gate_water_alanine_and_dmds() {
 
             println!(
                 "{:<12} | {:<14} | {:>8.3} | {:>8.2} | {:>12.3e} | {:>12.4}",
-                name, label, ms_per_step, res.mean_scf_iterations, res.max_energy_drift_ev, mev_per_atom
+                name,
+                label,
+                ms_per_step,
+                res.mean_scf_iterations,
+                res.max_energy_drift_ev,
+                mev_per_atom
             );
 
             if mev_per_atom >= 1.0 {
@@ -214,7 +220,12 @@ fn test_phase1_bomd_nve_gate_water_alanine_and_dmds() {
             let mev_per_atom = (res.max_energy_drift_ev * 1000.0) / (natoms as f64);
             println!(
                 "{:<12} | {:<14} | {:>8.3} | {:>8.2} | {:>12.3e} | {:>12.4}",
-                name, "Vac+D3H4/K3", ms_per_step, res.mean_scf_iterations, res.max_energy_drift_ev, mev_per_atom
+                name,
+                "Vac+D3H4/K3",
+                ms_per_step,
+                res.mean_scf_iterations,
+                res.max_energy_drift_ev,
+                mev_per_atom
             );
             if mev_per_atom >= 1.0 {
                 failures.push(format!(
@@ -267,7 +278,12 @@ fn test_phase1_bomd_nve_gate_water_alanine_and_dmds() {
             let mev_per_atom = (res.max_energy_drift_ev * 1000.0) / (natoms as f64);
             println!(
                 "{:<12} | {:<14} | {:>8.3} | {:>8.2} | {:>12.3e} | {:>12.4}",
-                name, "COSMO/XL-K3", ms_per_step, res.mean_scf_iterations, res.max_energy_drift_ev, mev_per_atom
+                name,
+                "COSMO/XL-K3",
+                ms_per_step,
+                res.mean_scf_iterations,
+                res.max_energy_drift_ev,
+                mev_per_atom
             );
             assert!(res.final_energy_ev.is_finite());
         }
@@ -310,7 +326,12 @@ fn test_phase1_bomd_nve_gate_water_alanine_and_dmds() {
             let mev_per_atom = (res.max_energy_drift_ev * 1000.0) / (natoms as f64);
             println!(
                 "{:<12} | {:<14} | {:>8.3} | {:>8.2} | {:>12.3e} | {:>12.4}",
-                name, label, ms_per_step, res.mean_scf_iterations, res.max_energy_drift_ev, mev_per_atom
+                name,
+                label,
+                ms_per_step,
+                res.mean_scf_iterations,
+                res.max_energy_drift_ev,
+                mev_per_atom
             );
             if mev_per_atom >= 0.5 {
                 failures.push(format!(
@@ -369,8 +390,15 @@ fn test_phase1_nvt_csvr_determinism_canonical_temp_and_streaming_io() {
         };
 
         let mut xyz = ExtendedXyzWriter::new(Vec::<u8>::new(), 10);
-        let mut dcd = DcdWriter::new(Cursor::new(Vec::<u8>::new()), natoms, 0.5, 5, 3 * natoms - 6, 10)
-            .unwrap();
+        let mut dcd = DcdWriter::new(
+            Cursor::new(Vec::<u8>::new()),
+            natoms,
+            0.5,
+            5,
+            3 * natoms - 6,
+            10,
+        )
+        .unwrap();
 
         let res = run_dynamic_reaction_coordinate_with_callback(
             &mut batch,
@@ -396,8 +424,14 @@ fn test_phase1_nvt_csvr_determinism_canonical_temp_and_streaming_io() {
     let (res_b, _, _) = run_csvr(20261209, false);
 
     // 1. Bit-exact determinism from ChaCha8Rng
-    assert_eq!(res_a.final_energy_ev.to_bits(), res_b.final_energy_ev.to_bits());
-    assert_eq!(res_a.frames.last().unwrap().coordinates, res_b.frames.last().unwrap().coordinates);
+    assert_eq!(
+        res_a.final_energy_ev.to_bits(),
+        res_b.final_energy_ev.to_bits()
+    );
+    assert_eq!(
+        res_a.frames.last().unwrap().coordinates,
+        res_b.frames.last().unwrap().coordinates
+    );
 
     // 2. Canonical temperature stability over post-equilibration production window (step >= 150)
     //    (Starting from the potential minimum initially converts half of K into V by equipartition.)

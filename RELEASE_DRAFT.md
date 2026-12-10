@@ -1,53 +1,69 @@
-# Release Notes: MOPAC_RS v0.2.0
+# Release Notes: MOPAC_RS v0.3.0
 
-> **Status**: Official Release v0.2.0  
-> **Date**: 2026-11-20  
+> **Status**: Release v0.3.0 — Quantum Born-Oppenheimer MD, True-SoA ALPB, $\mathrm{Cl}(3,0)$ Rotor `dcart`, and $O(N)$ `SP2 BCSR` Dispatcher  
+> **Date**: 2026-12-10  
 > **Base Branch**: `main`  
-> **Target Tag**: `v0.2.0`
+> **Target Tag**: `v0.3.0`
 
 ---
 
-## 1. Executive Summary
+## 1. Visual Highlight — Real-Time Quantum Charge Dynamics in Pure Rust
 
-Version `0.2.0` of `mopac_rs` delivers Data-Oriented Programming (DOP) algorithmic speedups (`1.71x–42.87x`), zero-allocation geometry-cached parallel SCF assembly, compact linear-scaling COSMO reaction-field evaluation (`29.11x` less coupling memory), tiled >64-atom Vulkan volumetric density evaluation, charged RHF / open-shell UHF Python coverage, and single-SCF property pipelines (`QuantumSession`) while preserving canonical **OpenMOPAC v23.2.5** double-precision parity:
+<p align="center">
+  <img src="assets/oxytocin_fase3_qcharge_movie.gif" alt="Oxytocin 1.0 ps Quantum BOMD — Real-Time Mulliken Charge Dynamics" width="760">
+</p>
 
-1. **$O(N^3)$ Tridiagonal Eigensolver (`mopac_core::scf::eigensolver`)**:
-   - Replaced cyclic Jacobi sweeps for $N > 12$ with zero-allocation Householder tridiagonalization (`tred2`) and implicitly shifted QL (`tql2`), retaining Jacobi fallback for tiny matrices ($N \le 12$) and edge-case convergence guards.
-   - Measured **`3.15x / 3.55x / 3.70x`** speedups on $64\times 64$, $150\times 150$, and $250\times 250$ symmetric matrices with `max|dLambda| = 0.00e+00`, orthonormality $\le 8.4 \times 10^{-15}$, and eigen-equation residual $\le 1.6 \times 10^{-13}$.
-2. **Zero-Allocation Parallel NDDO Fock & Gradient Engines (`multipoles.rs`, `nuclear_gradients.rs`)**:
-   - Introduced geometry-cached `NddoFockParallelPlan` in `ScfWorkspace` and `UhfWorkspace` with preallocated contiguous `diag_b_flat` arena (`0` heap allocations inside `execute()`) and work-weighted integral thresholds ($W = \sum |w_{AB}|$) spanning `s`, `sp`, and `d`-orbital regimes.
-   - Eliminated the `v0.1.5` intermediate-pair regression valley (`C14H30` `0.41x -> 0.95x`, `C38H78` `1.68x`, `C48H98` `1.43x`; `S14` PM7 `d`-orbital parity `|dHOF| = 0.00007 kcal/mol` vs OpenMOPAC Fortran) with `|dFock_Fro| = 0.00e+00`.
-   - Parallelized `precompute_diatomic_pairs` (`3.30x` on `C14H30`) and analytical RHF/UHF nuclear gradients via thread-local `DiatomicGradScratch` (`10.78x` on `C10H22`, `< 1e-12 eV/A` thread parity).
-3. **Compact & Parallel COSMO Implicit Solvation (`mopac_core::solvation::cosmo`)**:
-   - Compacted `CosmoState.b_matrix` from `(norbs^2 x nseg)` to intra-atom blocks (`29.11x` smaller footprint on `C14H30`, **`42.87x`** faster inner-SCF Fock step with `|dEdiel| = 0.00e+00 eV`).
-   - Parallelized `CosmoState::initialize` boundary matrix $A$ rows and atom-outer compact $B$-matrix bands (`1.71x` init speedup on `C14H30`; end-to-end `C20H42` COSMO SCF+Grad **`8.28x`** faster with RSS reduced from `75 MiB` to `33 MiB`).
-4. **Geometry Warm-Start, Charged RHF Optimization & Tightened Hessian Tolerances (`lbfgs.rs`, `hessian.rs`, `soscf.rs`)**:
-   - Added `ScfWorkspace::reset_for_new_geometry(keep_density)`, `run_rhf_soscf_with_options`, and `OptimizationOptions::charge` enabling exact closed-shell ion optimizations (`NH4+` and `OH-` PM6 optimized to `|dHOF| = 0.00000 kcal/mol` vs OpenMOPAC Fortran; neutral `C6H14` **`7.54x`** faster, `RMSD = 4.86e-07 A`).
-   - Parallelized Cartesian Hessian finite differences with tightened equilibrium/warm-start tolerances (`1e-9 / 1e-8`), achieving **`2.92x`** speedup on benzene PM6 with `0.000e+00 cm^-1` single- vs multi-thread drift and `|dZPVE| = 0.0006 kcal/mol` vs OpenMOPAC `FORCE`.
-5. **Tiled Vulkan GPU Density Grid & Parallel Cube Export (`mopac_gpu`, `export/cube.rs`)**:
-   - Replaced fixed 64-atom buffer truncation in `density_grid.comp` with tiled batch accumulation across arbitrary active-atom counts, reducing 72-atom dense cluster error from `3.88e-02` to **`4.00e-08`**.
-   - Added `OnceLock`-cached `GpuCubeEvaluator` (`5.28x` faster repeated GPU density cubes) and slice-parallel `.cube` ASCII voxel formatting (`3.19x` CPU cube throughput).
-6. **Python Single-SCF Pipelines, Open-Shell Properties & Correctness Fixes (`mopac_py`, `mopac_cli`)**:
-   - Exposed `QuantumSession` (`5.97x` on 5-property workflow, `|dE_tot| = 1.82e-12 eV`), `compute_gradients=False` (`5.19x` on `C24H50`), open-shell UHF dispatch in `bond_orders`/cubes, and optional `charge`, `uhf`, and `multiplicity` parameters on `MopacCalculator`.
-   - Fixed CLI `--gpu` silent NDDO disabling (`2.43914 -> 0.00000 kcal/mol` vs CPU), closed-shell charged RHF Mulliken occupation counts (`OH-` sum `+1.0 -> -1.0 e`), and `esp_charges` forwarding of `net_charge` (`OH-` panic -> `-1.0000 e`).
+<p align="center">
+  <img src="assets/oxytocin_fase3_quantum_render.png" alt="Oxytocin 1.0 ps Quantum BOMD 4-Panel Analysis" width="900">
+</p>
 
 ---
 
-## 2. Crate-by-Crate Release Status (`v0.2.0`)
+## 2. Benchmark Summary vs. `xtb` and `GROMACS 2026.3` (`AMBER99SB-ILDN`)
 
-| Crate | Version | Key Updates in `v0.2.0` |
+All timings measured on Linux `x86_64` (AMD Ryzen 7 170, 8 threads, `dt = 0.5 fs`, `300 K`):
+
+| Test Event | `GROMACS 2026.3` (`amber99sb-ildn`) | `xtb v6.8.0` (`GFN2-xTB`) | `mopac_rs v0.3.0` (`PM6-D3H4`, Pure Rust) |
+| :--- | :--- | :--- | :--- |
+| **Oxytocin 1.0 ps** (`136` at., `353` orb., S–S bridge) | `0.023 ms/step`; frozen charges (`Δq = 0.000 e`); dipole `28.27 ± 2.10 D` | `87.59 ms/step` (`GFN2 + MKL`) | **`62.35 ms/step`** steady (`74.78 ms` unthrottled ALPB Fase 3); dynamic **`Δq(S1) = 0.456 e`**, **`Δq(S6) = 0.307 e`** (COSMO: `Δq = 0.321 / 0.212 e`, dipole `30.44 ± 6.63 D`) |
+| **Asp–His Proton Jump** (`54` at., `138` orb.) | `0.019 ms/step`; **impossible** (harmonic N–H bond locks proton at `1.035 Å`) | — | **`12.95 ms/step`**; **spontaneous proton transfer at `t = 9.0 fs`** (`d(N–H): 1.042 -> 2.119 Å`, `d(O–H): 1.645 -> 0.910 Å`, Wiberg **`B(N–H): 0.7265 -> 0.0134`**, **`B(O–H): 0.1040 -> 0.8234`**) |
+| **Crambin `1CRN`** (`642` at., `1,653` orb., 3 S–S bridges) | `0.063 ms/step`; `RMSD = 0.650 Å`; `Δq(SG) = 0.000 e` | `4,615.6 ms/step` MD (vac, `shake=0`) | **`2,039.5 ms/step`** vac (**`2.26×` faster than `xtb`**) / `2,578.4 ms/step` COSMO (with persistent SP2 latch & `d`-orb threshold); `Δq(SG) = 0.0230 e` in `5 fs` |
+| **$O(N)$ `SP2 BCSR` Scaling** (`Ala_90` `2,256` / `Ala_180` `4,506` orb.) | — | — | **`2.10×`** (`S4`, `1.87×` full SCF) to **`13.58×`** (`S5`, `3.91×–5.19×` full SCF) solver speedup vs `faer` EVD (`|ΔE|/at <= 1.35e-9 kcal/mol`) |
+
+---
+
+## 3. What's New in `v0.3.0`
+
+1. **Production Born-Oppenheimer MD (`mopac_core::md`)**:
+   - Canonical Bussi–Donadio–Parrinello velocity-rescaling thermostat (`DrcEnsemble::NvtCsvr` with deterministic `ChaCha8Rng`), Velocity-Verlet integrator, COM linear/angular momentum projection, and optional spherical droplet wall (`SphericalWall`).
+   - Extended-Lagrangian density extrapolation (`XlBomdPredictor` / `XlBomdK3` + McWeeny purification) and equivariant local neural initial-guess predictor (`LocalNeuralPredictor`, `--features ml-guess`).
+2. **True-SoA ALPB Implicit Solvation (`mopac_core::solvation::gbsa`) & Regularized $\mathcal{Cl}(4,1)$ COSMO**:
+   - Smooth HCT-descreened ALPB Born radii and analytical forces (`GbsaParams`, `GbsaState`).
+   - Finite-area Gaussian softening in `cosmo.rs` with exact analytical derivatives and $\mathcal{Cl}(4,1)$ `CgaSphere64` sphere intersections (`cavity.rs`), cutting Alanine COSMO NVE drift $30\times$ (`34.85 -> 1.15 meV/atom`).
+3. **Analytical $\mathrm{Cl}(3,0)$ Rotor `dcart` Gradients (`local_cl3_dcart.rs`)**:
+   - Local $+z$ frame transformation of pair density blocks with 2-point radial derivative and analytical $\mathfrak{so}(3) \cong \mathrm{Cl}_2(3,0)$ transverse gradients (`7.89e-7 kcal/(mol·Å)` max error vs 6-point numerical reference).
+4. **Automatic Two-Regime SCF Dispatcher (`faer` EVD + `versorc_math::sp2` BCSR)**:
+   - Dispatches $N_{\text{orbs}} \ge 1{,}500$ (`sp` basis) or $N_{\text{orbs}} \ge 2{,}000$ (`d`-orbital basis such as sulfur) under `--features versor` to 64-byte aligned block-sparse Niklasson SP2 (`AVX2/FMA` `*_auto` with scalar fallback).
+   - Persistent `ScfWorkspace::sp2_latched_off` circuit breaker remembers small-gap SP2 non-convergence across consecutive BOMD steps without re-probing (reducing Crambin `1CRN` COSMO from `9,280.8` to `2,578.4 ms/step`).
+5. **Direct Visualization Exports (`Mol*` & `OVITO`)**:
+   - Binary CHARMM v24 `DcdWriter`, 5-column Mulliken `ExtendedXyzWriter`, and `export_mvs_trajectory_scene` emitting validated MolViewSpec v1.8 JSON scenes.
+
+---
+
+## 4. Crate-by-Crate Release Status (`v0.3.0`)
+
+| Crate | Version | Key Updates in `v0.3.0` |
 | :--- | :--- | :--- |
-| **`mopac_core`** | `0.2.0` | `tred2`+`tql2` eigensolver, cached zero-malloc `NddoFockParallelPlan`, parallel gradients, compact/parallel COSMO, charged L-BFGS, tightened warm-start Hessian, `run_rhf_soscf_with_options`, `run_saddle_with_state`, parallel `.cube` formatter. |
-| **`mopac_gpu`** | `0.2.0` | Tiled `density_grid.comp` / `.spv` removing the 64-atom active cluster truncation limit; parallel host voxel formatting. |
-| **`mopac` (`mopac_cli`)** | `0.2.0` | Preserves NDDO under `--gpu` while routing GPU `gamma` strictly to non-NDDO runs; forwards parsed/CLI `charge` into `OptimizationOptions`. |
-| **`mopac_py` (`mopac-py`)** | `0.2.0` | `QuantumSession`, `compute_gradients`, `OnceLock` GPU cube cache, open-shell UHF property/cube dispatch, `MopacCalculator` `charge`/`uhf`/`multiplicity` options, charged Mulliken/ESP/optimization fixes. |
+| **`mopac_core`** | `0.3.0` | `md` BOMD engine (`NvtCsvr`, `XlBomdK3`, `ml-guess`), True-SoA ALPB (`gbsa`), regularized $\mathcal{Cl}(4,1)$ COSMO, `Cl3Rotor` local `dcart`, `SP2 BCSR` two-regime SCF dispatcher + persistent latch, `DcdWriter`, `ExtendedXyzWriter`, `export_mvs_trajectory_scene`. |
+| **`mopac_gpu`** | `0.3.0` | Workspace alignment with `mopac_core 0.3.0`. |
+| **`mopac` (`mopac_cli`)** | `0.3.0` | Optional `versor` feature wiring and workspace alignment with `0.3.0`. |
+| **`mopac_py` (`mopac-py`)** | `0.3.0` | Workspace alignment with `0.3.0`. |
 
 ---
 
-## 3. Verification Summary
+## 5. Verification & Release Notes
 
-- `cargo fmt --all -- --check`: clean (0 diffs).
-- `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings`: clean (0 warnings).
-- `RUSTFLAGS="-D warnings" cargo test --workspace`: all unit, integration, GPU parity, quantum theorem, and OpenMOPAC v23.2.5 differential tests passing.
-- `python3 crates/mopac_py/tests/test_python_api.py`: 24/24 Python API tests passing against release build.
-- `maturin` wheel & `benchmarks/provenance.py` stamp verification: `mopac_py.__version__ == "0.2.0"`.
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets -- -D warnings` (and `-p mopac_core --features versor --all-targets -- -D warnings`)
+- `cargo test -p mopac_core --features versor --lib` (54/54), `sp2_crossover_parity` (2/2 fast + S4/S5 parity/speedup), `export_tests` (13/13), `bomd_phase1_gate`.
+- Full technical audits: [`explanations/09_VERSORC_MATH_CROSSOVER_AUDIT.md`](explanations/09_VERSORC_MATH_CROSSOVER_AUDIT.md), [`explanations/10_BOMD_AND_SP2_PIPELINE_SUMMARY.md`](explanations/10_BOMD_AND_SP2_PIPELINE_SUMMARY.md), [`explanations/11_GROMACS_VS_QUANTUM_BENCHMARK.md`](explanations/11_GROMACS_VS_QUANTUM_BENCHMARK.md).

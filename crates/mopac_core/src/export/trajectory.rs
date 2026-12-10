@@ -340,12 +340,10 @@ mod tests {
         dcd.write_frame(&frame1).unwrap();
         let bytes = dcd.into_inner().unwrap().into_inner();
 
-        let read_i32 = |off: usize| -> i32 {
-            i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
-        };
-        let read_f32 = |off: usize| -> f32 {
-            f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
-        };
+        let read_i32 =
+            |off: usize| -> i32 { i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) };
+        let read_f32 =
+            |off: usize| -> f32 { f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) };
 
         // Block 1: 84 + "CORD" + 20 i32s + 84 = 92 bytes
         assert_eq!(read_i32(0), 84);

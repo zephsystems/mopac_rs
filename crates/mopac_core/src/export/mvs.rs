@@ -153,7 +153,10 @@ pub fn export_mvs_trajectory_scene(
                 )
             })
             .collect();
-        format!("[\n                      {}\n                    ]", entries.join(",\n                      "))
+        format!(
+            "[\n                      {}\n                    ]",
+            entries.join(",\n                      ")
+        )
     };
 
     let mvs_json = format!(

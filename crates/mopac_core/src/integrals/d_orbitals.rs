@@ -1588,58 +1588,190 @@ pub fn compute_reppd2_versor(
 
     if has_d_b {
         let ij = INDEXD[0][0];
-        core[4][1] =
-            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[4][0], 0, 0, 2, 0, 1, r_bohr)
-                * ev
-                * tore_a;
-        core[5][1] =
-            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[4][1], 0, 0, 2, 1, 1, r_bohr)
-                * ev
-                * tore_a;
-        core[6][1] =
-            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[4][4], 0, 0, 2, 2, 1, r_bohr)
-                * ev
-                * tore_a;
-        core[7][1] =
-            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[5][2], 0, 0, 2, 1, 1, r_bohr)
-                * ev
-                * tore_a;
-        core[8][1] =
-            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[5][5], 0, 0, 2, 2, 1, r_bohr)
-                * ev
-                * tore_a;
-        core[9][1] =
-            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[7][7], 0, 0, 2, 2, 1, r_bohr)
-                * ev
-                * tore_a;
+        core[4][1] = -rijkl_inline(
+            po_a,
+            ddp_a,
+            po_b,
+            ddp_b,
+            ij,
+            INDEXD[4][0],
+            0,
+            0,
+            2,
+            0,
+            1,
+            r_bohr,
+        ) * ev
+            * tore_a;
+        core[5][1] = -rijkl_inline(
+            po_a,
+            ddp_a,
+            po_b,
+            ddp_b,
+            ij,
+            INDEXD[4][1],
+            0,
+            0,
+            2,
+            1,
+            1,
+            r_bohr,
+        ) * ev
+            * tore_a;
+        core[6][1] = -rijkl_inline(
+            po_a,
+            ddp_a,
+            po_b,
+            ddp_b,
+            ij,
+            INDEXD[4][4],
+            0,
+            0,
+            2,
+            2,
+            1,
+            r_bohr,
+        ) * ev
+            * tore_a;
+        core[7][1] = -rijkl_inline(
+            po_a,
+            ddp_a,
+            po_b,
+            ddp_b,
+            ij,
+            INDEXD[5][2],
+            0,
+            0,
+            2,
+            1,
+            1,
+            r_bohr,
+        ) * ev
+            * tore_a;
+        core[8][1] = -rijkl_inline(
+            po_a,
+            ddp_a,
+            po_b,
+            ddp_b,
+            ij,
+            INDEXD[5][5],
+            0,
+            0,
+            2,
+            2,
+            1,
+            r_bohr,
+        ) * ev
+            * tore_a;
+        core[9][1] = -rijkl_inline(
+            po_a,
+            ddp_a,
+            po_b,
+            ddp_b,
+            ij,
+            INDEXD[7][7],
+            0,
+            0,
+            2,
+            2,
+            1,
+            r_bohr,
+        ) * ev
+            * tore_a;
     }
 
     if has_d_a {
         let ij = INDEXD[0][0];
-        core[4][0] =
-            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[4][0], ij, 2, 0, 0, 0, 2, r_bohr)
-                * ev
-                * tore_b;
-        core[5][0] =
-            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[4][1], ij, 2, 1, 0, 0, 2, r_bohr)
-                * ev
-                * tore_b;
-        core[6][0] =
-            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[4][4], ij, 2, 2, 0, 0, 2, r_bohr)
-                * ev
-                * tore_b;
-        core[7][0] =
-            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[5][2], ij, 2, 1, 0, 0, 2, r_bohr)
-                * ev
-                * tore_b;
-        core[8][0] =
-            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[5][5], ij, 2, 2, 0, 0, 2, r_bohr)
-                * ev
-                * tore_b;
-        core[9][0] =
-            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[7][7], ij, 2, 2, 0, 0, 2, r_bohr)
-                * ev
-                * tore_b;
+        core[4][0] = -rijkl_inline(
+            po_a,
+            ddp_a,
+            po_b,
+            ddp_b,
+            INDEXD[4][0],
+            ij,
+            2,
+            0,
+            0,
+            0,
+            2,
+            r_bohr,
+        ) * ev
+            * tore_b;
+        core[5][0] = -rijkl_inline(
+            po_a,
+            ddp_a,
+            po_b,
+            ddp_b,
+            INDEXD[4][1],
+            ij,
+            2,
+            1,
+            0,
+            0,
+            2,
+            r_bohr,
+        ) * ev
+            * tore_b;
+        core[6][0] = -rijkl_inline(
+            po_a,
+            ddp_a,
+            po_b,
+            ddp_b,
+            INDEXD[4][4],
+            ij,
+            2,
+            2,
+            0,
+            0,
+            2,
+            r_bohr,
+        ) * ev
+            * tore_b;
+        core[7][0] = -rijkl_inline(
+            po_a,
+            ddp_a,
+            po_b,
+            ddp_b,
+            INDEXD[5][2],
+            ij,
+            2,
+            1,
+            0,
+            0,
+            2,
+            r_bohr,
+        ) * ev
+            * tore_b;
+        core[8][0] = -rijkl_inline(
+            po_a,
+            ddp_a,
+            po_b,
+            ddp_b,
+            INDEXD[5][5],
+            ij,
+            2,
+            2,
+            0,
+            0,
+            2,
+            r_bohr,
+        ) * ev
+            * tore_b;
+        core[9][0] = -rijkl_inline(
+            po_a,
+            ddp_a,
+            po_b,
+            ddp_b,
+            INDEXD[7][7],
+            ij,
+            2,
+            2,
+            0,
+            0,
+            2,
+            r_bohr,
+        ) * ev
+            * tore_b;
     }
 }
 
@@ -1745,21 +1877,189 @@ pub fn compute_reppd2_batch4_versor(
         let r_bohr = r_bohrs[lane];
         if has_d_b {
             let ij = INDEXD[0][0];
-            cores[lane][4][1] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[4][0], 0, 0, 2, 0, 1, r_bohr) * ev * tore_a;
-            cores[lane][5][1] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[4][1], 0, 0, 2, 1, 1, r_bohr) * ev * tore_a;
-            cores[lane][6][1] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[4][4], 0, 0, 2, 2, 1, r_bohr) * ev * tore_a;
-            cores[lane][7][1] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[5][2], 0, 0, 2, 1, 1, r_bohr) * ev * tore_a;
-            cores[lane][8][1] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[5][5], 0, 0, 2, 2, 1, r_bohr) * ev * tore_a;
-            cores[lane][9][1] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[7][7], 0, 0, 2, 2, 1, r_bohr) * ev * tore_a;
+            cores[lane][4][1] = -rijkl_inline(
+                po_a,
+                ddp_a,
+                po_b,
+                ddp_b,
+                ij,
+                INDEXD[4][0],
+                0,
+                0,
+                2,
+                0,
+                1,
+                r_bohr,
+            ) * ev
+                * tore_a;
+            cores[lane][5][1] = -rijkl_inline(
+                po_a,
+                ddp_a,
+                po_b,
+                ddp_b,
+                ij,
+                INDEXD[4][1],
+                0,
+                0,
+                2,
+                1,
+                1,
+                r_bohr,
+            ) * ev
+                * tore_a;
+            cores[lane][6][1] = -rijkl_inline(
+                po_a,
+                ddp_a,
+                po_b,
+                ddp_b,
+                ij,
+                INDEXD[4][4],
+                0,
+                0,
+                2,
+                2,
+                1,
+                r_bohr,
+            ) * ev
+                * tore_a;
+            cores[lane][7][1] = -rijkl_inline(
+                po_a,
+                ddp_a,
+                po_b,
+                ddp_b,
+                ij,
+                INDEXD[5][2],
+                0,
+                0,
+                2,
+                1,
+                1,
+                r_bohr,
+            ) * ev
+                * tore_a;
+            cores[lane][8][1] = -rijkl_inline(
+                po_a,
+                ddp_a,
+                po_b,
+                ddp_b,
+                ij,
+                INDEXD[5][5],
+                0,
+                0,
+                2,
+                2,
+                1,
+                r_bohr,
+            ) * ev
+                * tore_a;
+            cores[lane][9][1] = -rijkl_inline(
+                po_a,
+                ddp_a,
+                po_b,
+                ddp_b,
+                ij,
+                INDEXD[7][7],
+                0,
+                0,
+                2,
+                2,
+                1,
+                r_bohr,
+            ) * ev
+                * tore_a;
         }
         if has_d_a {
             let ij = INDEXD[0][0];
-            cores[lane][4][0] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[4][0], ij, 2, 0, 0, 0, 2, r_bohr) * ev * tore_b;
-            cores[lane][5][0] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[4][1], ij, 2, 1, 0, 0, 2, r_bohr) * ev * tore_b;
-            cores[lane][6][0] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[4][4], ij, 2, 2, 0, 0, 2, r_bohr) * ev * tore_b;
-            cores[lane][7][0] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[5][2], ij, 2, 1, 0, 0, 2, r_bohr) * ev * tore_b;
-            cores[lane][8][0] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[5][5], ij, 2, 2, 0, 0, 2, r_bohr) * ev * tore_b;
-            cores[lane][9][0] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[7][7], ij, 2, 2, 0, 0, 2, r_bohr) * ev * tore_b;
+            cores[lane][4][0] = -rijkl_inline(
+                po_a,
+                ddp_a,
+                po_b,
+                ddp_b,
+                INDEXD[4][0],
+                ij,
+                2,
+                0,
+                0,
+                0,
+                2,
+                r_bohr,
+            ) * ev
+                * tore_b;
+            cores[lane][5][0] = -rijkl_inline(
+                po_a,
+                ddp_a,
+                po_b,
+                ddp_b,
+                INDEXD[4][1],
+                ij,
+                2,
+                1,
+                0,
+                0,
+                2,
+                r_bohr,
+            ) * ev
+                * tore_b;
+            cores[lane][6][0] = -rijkl_inline(
+                po_a,
+                ddp_a,
+                po_b,
+                ddp_b,
+                INDEXD[4][4],
+                ij,
+                2,
+                2,
+                0,
+                0,
+                2,
+                r_bohr,
+            ) * ev
+                * tore_b;
+            cores[lane][7][0] = -rijkl_inline(
+                po_a,
+                ddp_a,
+                po_b,
+                ddp_b,
+                INDEXD[5][2],
+                ij,
+                2,
+                1,
+                0,
+                0,
+                2,
+                r_bohr,
+            ) * ev
+                * tore_b;
+            cores[lane][8][0] = -rijkl_inline(
+                po_a,
+                ddp_a,
+                po_b,
+                ddp_b,
+                INDEXD[5][5],
+                ij,
+                2,
+                2,
+                0,
+                0,
+                2,
+                r_bohr,
+            ) * ev
+                * tore_b;
+            cores[lane][9][0] = -rijkl_inline(
+                po_a,
+                ddp_a,
+                po_b,
+                ddp_b,
+                INDEXD[7][7],
+                ij,
+                2,
+                2,
+                0,
+                0,
+                2,
+                r_bohr,
+            ) * ev
+                * tore_b;
         }
     }
 }
@@ -2207,7 +2507,13 @@ pub fn tx_rotatd_versor(
     for i in 0..3 {
         let out_row = INDX[i + 1][0] - 1;
         let coeffs = [rot.sp[0][i], rot.sp[1][i], rot.sp[2][i]];
-        accum_row_k(&mut ww[out_row * limkl..(out_row + 1) * limkl], &v, &P_S_IJS, &coeffs, limkl);
+        accum_row_k(
+            &mut ww[out_row * limkl..(out_row + 1) * limkl],
+            &v,
+            &P_S_IJS,
+            &coeffs,
+            limkl,
+        );
     }
 
     // mm = 3: (p_i, p_j) -> 6 output rows from 6 sources
@@ -2279,16 +2585,32 @@ pub fn tx_rotatd_versor(
             rot.sd[3][i],
             rot.sd[4][i],
         ];
-        accum_row_k(&mut ww[out_row * limkl..(out_row + 1) * limkl], &v, &D_S_IJS, &coeffs, limkl);
+        accum_row_k(
+            &mut ww[out_row * limkl..(out_row + 1) * limkl],
+            &v,
+            &D_S_IJS,
+            &coeffs,
+            limkl,
+        );
     }
 
     // mm = 5: (d_i, p_j) -> 15 output rows from 15 sources
     const D_P_IJS: [usize; 15] = [
-        INDEXD[4][1] - 1, INDEXD[4][2] - 1, INDEXD[4][3] - 1,
-        INDEXD[5][1] - 1, INDEXD[5][2] - 1, INDEXD[5][3] - 1,
-        INDEXD[6][1] - 1, INDEXD[6][2] - 1, INDEXD[6][3] - 1,
-        INDEXD[7][1] - 1, INDEXD[7][2] - 1, INDEXD[7][3] - 1,
-        INDEXD[8][1] - 1, INDEXD[8][2] - 1, INDEXD[8][3] - 1,
+        INDEXD[4][1] - 1,
+        INDEXD[4][2] - 1,
+        INDEXD[4][3] - 1,
+        INDEXD[5][1] - 1,
+        INDEXD[5][2] - 1,
+        INDEXD[5][3] - 1,
+        INDEXD[6][1] - 1,
+        INDEXD[6][2] - 1,
+        INDEXD[6][3] - 1,
+        INDEXD[7][1] - 1,
+        INDEXD[7][2] - 1,
+        INDEXD[7][3] - 1,
+        INDEXD[8][1] - 1,
+        INDEXD[8][2] - 1,
+        INDEXD[8][3] - 1,
     ];
     for i in 1..=5 {
         for j in 1..=3 {
@@ -2296,33 +2618,45 @@ pub fn tx_rotatd_versor(
             let ij1 = 3 * (i - 1) + j - 1;
             let dp_m = &rot.dp[ij1];
             let coeffs = [
-                dp_m[0][0], dp_m[0][1], dp_m[0][2],
-                dp_m[1][0], dp_m[1][1], dp_m[1][2],
-                dp_m[2][0], dp_m[2][1], dp_m[2][2],
-                dp_m[3][0], dp_m[3][1], dp_m[3][2],
-                dp_m[4][0], dp_m[4][1], dp_m[4][2],
+                dp_m[0][0], dp_m[0][1], dp_m[0][2], dp_m[1][0], dp_m[1][1], dp_m[1][2], dp_m[2][0],
+                dp_m[2][1], dp_m[2][2], dp_m[3][0], dp_m[3][1], dp_m[3][2], dp_m[4][0], dp_m[4][1],
+                dp_m[4][2],
             ];
-            accum_row_k(&mut ww[out_row * limkl..(out_row + 1) * limkl], &v, &D_P_IJS, &coeffs, limkl);
+            accum_row_k(
+                &mut ww[out_row * limkl..(out_row + 1) * limkl],
+                &v,
+                &D_P_IJS,
+                &coeffs,
+                limkl,
+            );
         }
     }
 
     // mm = 6: (d_i, d_j) -> 15 output rows from 15 sources
     const D_D_IJS: [usize; 15] = [
         INDEXD[4][4] - 1,
-        INDEXD[5][4] - 1, INDEXD[5][5] - 1,
-        INDEXD[6][4] - 1, INDEXD[6][5] - 1, INDEXD[6][6] - 1,
-        INDEXD[7][4] - 1, INDEXD[7][5] - 1, INDEXD[7][6] - 1, INDEXD[7][7] - 1,
-        INDEXD[8][4] - 1, INDEXD[8][5] - 1, INDEXD[8][6] - 1, INDEXD[8][7] - 1, INDEXD[8][8] - 1,
+        INDEXD[5][4] - 1,
+        INDEXD[5][5] - 1,
+        INDEXD[6][4] - 1,
+        INDEXD[6][5] - 1,
+        INDEXD[6][6] - 1,
+        INDEXD[7][4] - 1,
+        INDEXD[7][5] - 1,
+        INDEXD[7][6] - 1,
+        INDEXD[7][7] - 1,
+        INDEXD[8][4] - 1,
+        INDEXD[8][5] - 1,
+        INDEXD[8][6] - 1,
+        INDEXD[8][7] - 1,
+        INDEXD[8][8] - 1,
     ];
     for i in 1..=5 {
         let out_diag = INDX[i + 3][i + 3] - 1;
         let dd_m = &rot.d_d[i - 1];
         let coeffs = [
-            dd_m[0][0],
-            dd_m[1][0], dd_m[1][1],
-            dd_m[2][0], dd_m[2][1], dd_m[2][2],
-            dd_m[3][0], dd_m[3][1], dd_m[3][2], dd_m[3][3],
-            dd_m[4][0], dd_m[4][1], dd_m[4][2], dd_m[4][3], dd_m[4][4],
+            dd_m[0][0], dd_m[1][0], dd_m[1][1], dd_m[2][0], dd_m[2][1], dd_m[2][2], dd_m[3][0],
+            dd_m[3][1], dd_m[3][2], dd_m[3][3], dd_m[4][0], dd_m[4][1], dd_m[4][2], dd_m[4][3],
+            dd_m[4][4],
         ];
         accum_row_k(
             &mut ww[out_diag * limkl..(out_diag + 1) * limkl],
@@ -2337,10 +2671,20 @@ pub fn tx_rotatd_versor(
             let dd_off = &rot.d_d[ij1];
             let coeffs_off = [
                 dd_off[0][0],
-                dd_off[1][0], dd_off[1][1],
-                dd_off[2][0], dd_off[2][1], dd_off[2][2],
-                dd_off[3][0], dd_off[3][1], dd_off[3][2], dd_off[3][3],
-                dd_off[4][0], dd_off[4][1], dd_off[4][2], dd_off[4][3], dd_off[4][4],
+                dd_off[1][0],
+                dd_off[1][1],
+                dd_off[2][0],
+                dd_off[2][1],
+                dd_off[2][2],
+                dd_off[3][0],
+                dd_off[3][1],
+                dd_off[3][2],
+                dd_off[3][3],
+                dd_off[4][0],
+                dd_off[4][1],
+                dd_off[4][2],
+                dd_off[4][3],
+                dd_off[4][4],
             ];
             accum_row_k(
                 &mut ww[out_off * limkl..(out_off + 1) * limkl],

@@ -570,14 +570,7 @@ where
 
     // 2. Initial potential energy and forces: F(0) = -\nabla E(x(0))
     let (mut current_pot_ev, initial_scf) = evaluate_energy_and_gradients(
-        batch,
-        model,
-        scf_ws,
-        grad_ws,
-        drc_ws,
-        predictor,
-        options,
-        true,
+        batch, model, scf_ws, grad_ws, drc_ws, predictor, options, true,
     );
     let mut total_scf_iters = initial_scf.iterations;
     let mut step_scf_iters_sum = 0usize;
@@ -629,14 +622,7 @@ where
 
         // Step 2: Evaluate new potential energy and forces at x(t + dt)
         let (pot_ev, scf_res) = evaluate_energy_and_gradients(
-            batch,
-            model,
-            scf_ws,
-            grad_ws,
-            drc_ws,
-            predictor,
-            options,
-            false,
+            batch, model, scf_ws, grad_ws, drc_ws, predictor, options, false,
         );
         current_pot_ev = pot_ev;
         total_scf_iters += scf_res.iterations;

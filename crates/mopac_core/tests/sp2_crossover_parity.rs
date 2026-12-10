@@ -1,13 +1,13 @@
 #![cfg(feature = "versor")]
 
-use mopac_core::parameters::pm6::Pm6Model;
 use mopac_core::parameters::ParameterModel;
+use mopac_core::parameters::pm6::Pm6Model;
 use mopac_core::scf::density::compute_density_matrix;
 use mopac_core::scf::eigensolver::diagonalize_symmetric_with_work;
-use mopac_core::scf::scf_loop::{run_rhf_scf_with_options, ScfOptions};
+use mopac_core::scf::scf_loop::{ScfOptions, run_rhf_scf_with_options};
 use mopac_core::types::{AlignedMatrix, MolecularBatch, ScfWorkspace};
 use std::time::Instant;
-use versorc_math::sp2::{sp2_purify_bcsr_into, BcsrSp2Workspace, Sp2Config};
+use versorc_math::sp2::{BcsrSp2Workspace, Sp2Config, sp2_purify_bcsr_into};
 
 const EV_TO_KCAL_MOL: f64 = 23.060_547_830_619_03;
 
@@ -287,7 +287,8 @@ fn test_s4_ala90_and_s5_ala180_sp2_parity_and_speedup() {
     let model = Pm6Model;
     println!("\n=== MOPAC_CORE SP2 CROSSOVER REGRESSION AUDIT (S4_Ala90 & S5_Ala180) ===");
 
-    for &(label, k, min_solve_speedup) in &[("S4_Ala90", 90usize, 1.8), ("S5_Ala180", 180usize, 10.0)]
+    for &(label, k, min_solve_speedup) in
+        &[("S4_Ala90", 90usize, 1.8), ("S5_Ala180", 180usize, 10.0)]
     {
         let (z, coords) = build_polyalanine_alpha_helix(k);
         let batch = MolecularBatch::new_for_model(z, &coords, &model);
@@ -411,13 +412,17 @@ fn test_s4_ala90_and_s5_ala180_sp2_parity_and_speedup() {
             assert!(
                 de_per_atom_kcal <= 1e-4,
                 "{} tau={:.0e}: energy parity failed ({:.3e} > 1e-4 kcal/mol/atom)",
-                label, tau, de_per_atom_kcal
+                label,
+                tau,
+                de_per_atom_kcal
             );
             if (tau - 1e-8).abs() < 1e-15 {
                 assert!(
                     solve_speedup >= min_solve_speedup,
                     "{} tau=1e-8: solver speedup {:.2}x < {:.2}x target",
-                    label, solve_speedup, min_solve_speedup
+                    label,
+                    solve_speedup,
+                    min_solve_speedup
                 );
             }
         }

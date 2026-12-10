@@ -7,14 +7,14 @@ use mopac_core::md::{
     BomdEnsemble, BomdOptions, BomdWorkspace, DensityExtrapolation, InitialVelocities,
     run_bomd_with_callback,
 };
-use mopac_core::parameters::pm6::Pm6Model;
 use mopac_core::parameters::ParameterModel;
+use mopac_core::parameters::pm6::Pm6Model;
 #[cfg(feature = "versor")]
 use mopac_core::scf::density::compute_density_matrix;
 #[cfg(feature = "versor")]
 use mopac_core::scf::eigensolver::diagonalize_symmetric_with_work;
 use mopac_core::scf::scf_loop::{
-    run_rhf_scf_adaptive_with_nddo_cosmo_and_charge, run_rhf_scf_with_options, ScfOptions,
+    ScfOptions, run_rhf_scf_adaptive_with_nddo_cosmo_and_charge, run_rhf_scf_with_options,
 };
 use mopac_core::solvation::{CosmoParams, GbsaParams};
 #[cfg(feature = "versor")]
@@ -24,7 +24,7 @@ use std::fs::File;
 use std::io::Write;
 use std::time::Instant;
 #[cfg(feature = "versor")]
-use versorc_math::sp2::{sp2_purify_bcsr, BcsrSp2Workspace, Sp2Config};
+use versorc_math::sp2::{BcsrSp2Workspace, Sp2Config, sp2_purify_bcsr};
 
 fn sym_to_z(s: &str) -> u8 {
     match s {
@@ -124,7 +124,10 @@ fn run_event2_proton_transfer() {
     // Indices from asp_his_em.pdb: OD1=14, OD2=15, NE2=42, HE2=43
     let (idx_od1, idx_od2, idx_n, idx_h) = (14usize, 15usize, 42usize, 43usize);
 
-    println!("\n=== EVENT 2: SPONTANEOUS PROTON TRANSFER (Asp-His Salt Bridge, {} atoms, {} orbs) ===", batch.natoms, batch.norbs);
+    println!(
+        "\n=== EVENT 2: SPONTANEOUS PROTON TRANSFER (Asp-His Salt Bridge, {} atoms, {} orbs) ===",
+        batch.natoms, batch.norbs
+    );
     println!(
         "  Start (AMBER EM): d(N-H)={:.4} A, d(OD2-H)={:.4} A, d(OD1-H)={:.4} A",
         dist3(coords[idx_n], coords[idx_h]),
@@ -179,9 +182,8 @@ fn run_event2_proton_transfer() {
     xyz_writer.flush().unwrap();
 
     // Evaluate exact Wiberg bond orders on every recorded frame (warm-started SCF)
-    let mut csv = std::io::BufWriter::new(
-        File::create(format!("{dir}/mopac_proton_transfer.csv")).unwrap(),
-    );
+    let mut csv =
+        std::io::BufWriter::new(File::create(format!("{dir}/mopac_proton_transfer.csv")).unwrap());
     writeln!(
         csv,
         "step,time_fs,d_nh_a,d_oh_a,d_on_a,wiberg_nh,wiberg_oh,q_o,q_h,q_n,temp_k"
@@ -249,7 +251,17 @@ fn run_event2_proton_transfer() {
         writeln!(
             csv,
             "{},{:.2},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.2}",
-            frame.step, frame.time_fs, d_nh, d_oh, d_on, b_nh, b_oh, q_o, q_h, q_n, frame.temperature_k
+            frame.step,
+            frame.time_fs,
+            d_nh,
+            d_oh,
+            d_on,
+            b_nh,
+            b_oh,
+            q_o,
+            q_h,
+            q_n,
+            frame.temperature_k
         )
         .unwrap();
     }
@@ -417,7 +429,14 @@ fn run_event3_crambin(solv_mode: &str) {
             ..Default::default()
         };
         let ts = Instant::now();
-        let sp2_res = sp2_purify_bcsr(&ws_faer.fock.data, &offsets, batch0.norbs, nocc, &cfg, &mut bws);
+        let sp2_res = sp2_purify_bcsr(
+            &ws_faer.fock.data,
+            &offsets,
+            batch0.norbs,
+            nocc,
+            &cfg,
+            &mut bws,
+        );
         let sp2_1step_ms = ts.elapsed().as_secs_f64() * 1000.0;
         println!(
             "  1CRN 1-step solver diag | max_block_dim={} | faer_EVD={:.1} ms | SP2(1e-8)={:.1} ms (conv={}, it={}, BlkNNZ={:.2}%)",
