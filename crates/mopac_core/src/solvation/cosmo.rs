@@ -172,17 +172,27 @@ impl CosmoState {
                 } else {
                     let nfl_j = sj.fine_elements.len();
                     if nfl_i > 0 && nfl_j > 0 {
+                        let same_atom = si.atom_index == sj.atom_index;
                         let mut aa_near = 0.0f64;
                         for fk in &si.fine_elements {
                             for fl in &sj.fine_elements {
                                 let d2_fl = (fk.position[0] - fl.position[0]).powi(2)
                                     + (fk.position[1] - fl.position[1]).powi(2)
                                     + (fk.position[2] - fl.position[2]).powi(2);
-                                // Finite-area Gaussian/disk softening matching diagonal self-energy
-                                // fdiagr / sqrt(a) at d = 0, eliminating 1/r singularity for overlapping patches.
-                                let sigma2 = 0.5 * (fk.area + fl.area) / fdiagr2;
-                                let dist = (d2_fl + sigma2).sqrt();
-                                aa_near += fk.area * fl.area / dist;
+                                // Apply finite-area Gaussian/disk softening only to inter-atom
+                                // segment pairs (which approach/overlap during MD and enter
+                                // `compute_cosmo_gradients`). Segments on the same rigid atomic
+                                // sphere never collide and have zero mutual nuclear gradient,
+                                // preserving exact canonical OpenMOPAC self-sphere parity.
+                                let dist = if same_atom {
+                                    d2_fl.sqrt()
+                                } else {
+                                    let sigma2 = 0.5 * (fk.area + fl.area) / fdiagr2;
+                                    (d2_fl + sigma2).sqrt()
+                                };
+                                if dist > 1e-12 {
+                                    aa_near += fk.area * fl.area / dist;
+                                }
                             }
                         }
                         if si.area > 1e-12 && sj.area > 1e-12 {

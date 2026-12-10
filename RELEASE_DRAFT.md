@@ -10,11 +10,11 @@
 ## 1. Visual Highlight — Real-Time Quantum Charge Dynamics in Pure Rust
 
 <p align="center">
-  <img src="assets/oxytocin_fase3_qcharge_movie.gif" alt="Oxytocin 1.0 ps Quantum BOMD — Real-Time Mulliken Charge Dynamics" width="760">
+  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/v0.3.0/assets/oxytocin_fase3_qcharge_movie.gif" alt="Oxytocin 1.0 ps Quantum BOMD — Real-Time Mulliken Charge Dynamics" width="760">
 </p>
 
 <p align="center">
-  <img src="assets/oxytocin_fase3_quantum_render.png" alt="Oxytocin 1.0 ps Quantum BOMD 4-Panel Analysis" width="900">
+  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/v0.3.0/assets/oxytocin_fase3_quantum_render.png" alt="Oxytocin 1.0 ps Quantum BOMD 4-Panel Analysis" width="900">
 </p>
 
 ---
