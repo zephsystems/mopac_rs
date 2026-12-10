@@ -2033,6 +2033,7 @@ pub fn drc(
         use_nddo: use_nddo.unwrap_or(true),
         scf_energy_tol: 1e-8,
         scf_density_tol: 1e-7,
+        ..Default::default()
     };
 
     let res = run_dynamic_reaction_coordinate(

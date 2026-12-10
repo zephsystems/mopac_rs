@@ -128,6 +128,7 @@ impl CosmoState {
         // 1. Construct electrostatic interaction matrix A with canonical fine element integration
         let mut a_mat = AlignedMatrix::zeroed(nseg, nseg);
         let fdiagr = 2.1 * PI.sqrt(); // 1.07 * sqrt(4*pi)
+        let fdiagr2 = fdiagr * fdiagr;
         let disex2 = 4.0 * (1.7 * 4.0f64).powi(2) / 42.0; // 4.4038 A^2
         let segments = &cavity.segments;
 
@@ -174,13 +175,14 @@ impl CosmoState {
                         let mut aa_near = 0.0f64;
                         for fk in &si.fine_elements {
                             for fl in &sj.fine_elements {
-                                let dist = ((fk.position[0] - fl.position[0]).powi(2)
+                                let d2_fl = (fk.position[0] - fl.position[0]).powi(2)
                                     + (fk.position[1] - fl.position[1]).powi(2)
-                                    + (fk.position[2] - fl.position[2]).powi(2))
-                                .sqrt();
-                                if dist > 1e-12 {
-                                    aa_near += fk.area * fl.area / dist;
-                                }
+                                    + (fk.position[2] - fl.position[2]).powi(2);
+                                // Finite-area Gaussian/disk softening matching diagonal self-energy
+                                // fdiagr / sqrt(a) at d = 0, eliminating 1/r singularity for overlapping patches.
+                                let sigma2 = 0.5 * (fk.area + fl.area) / fdiagr2;
+                                let dist = (d2_fl + sigma2).sqrt();
+                                aa_near += fk.area * fl.area / dist;
                             }
                         }
                         if si.area > 1e-12 && sj.area > 1e-12 {
@@ -571,16 +573,22 @@ impl CosmoState {
             }
         }
 
-        // 1. Conductor screening charge segment-segment forces
+        // 1. Conductor screening charge segment-segment forces (exact derivative of regularized A_kl)
+        let fdiagr = 2.1 * PI.sqrt();
+        let fdiagr2 = fdiagr * fdiagr;
+        let disex2 = 4.0 * (1.7 * 4.0f64).powi(2) / 42.0;
+
         for (k, &q_elec_k) in q_elec.iter().enumerate().take(nseg) {
-            let iak = self.cavity.segments[k].atom_index;
-            let xk = self.cavity.segments[k].position;
+            let sk = &self.cavity.segments[k];
+            let iak = sk.atom_index;
+            let xk = sk.position;
             let qsk = self.q_nuc[k] + q_elec_k;
 
             for (l, &q_elec_l) in q_elec.iter().enumerate().take(k) {
-                let ial = self.cavity.segments[l].atom_index;
+                let sl = &self.cavity.segments[l];
+                let ial = sl.atom_index;
                 if ial != iak {
-                    let xl = self.cavity.segments[l].position;
+                    let xl = sl.position;
                     let qsl = self.q_nuc[l] + q_elec_l;
 
                     let dx = xl[0] - xk[0];
@@ -588,9 +596,52 @@ impl CosmoState {
                     let dz = xl[2] - xk[2];
                     let dist2 = dx * dx + dy * dy + dz * dz;
 
-                    if dist2 > 1e-10 {
+                    if dist2 > disex2 {
                         let dist3 = dist2 * dist2.sqrt();
                         let ff = qsk * qsl * (-A0_EV) / (dist3 * fepsi);
+
+                        gradients[iak][0] -= dx * ff;
+                        gradients[iak][1] -= dy * ff;
+                        gradients[iak][2] -= dz * ff;
+
+                        gradients[ial][0] += dx * ff;
+                        gradients[ial][1] += dy * ff;
+                        gradients[ial][2] += dz * ff;
+                    } else if !sk.fine_elements.is_empty()
+                        && !sl.fine_elements.is_empty()
+                        && sk.area > 1e-12
+                        && sl.area > 1e-12
+                    {
+                        let mut gx = 0.0f64;
+                        let mut gy = 0.0f64;
+                        let mut gz = 0.0f64;
+                        for fk in &sk.fine_elements {
+                            for fl in &sl.fine_elements {
+                                let fx = fl.position[0] - fk.position[0];
+                                let fy = fl.position[1] - fk.position[1];
+                                let fz = fl.position[2] - fk.position[2];
+                                let f_d2 = fx * fx + fy * fy + fz * fz;
+                                let sigma2 = 0.5 * (fk.area + fl.area) / fdiagr2;
+                                let eff_d2 = f_d2 + sigma2;
+                                let w = fk.area * fl.area / (eff_d2 * eff_d2.sqrt());
+                                gx += fx * w;
+                                gy += fy * w;
+                                gz += fz * w;
+                            }
+                        }
+                        let scale = qsk * qsl * (-A0_EV) / (sk.area * sl.area * fepsi);
+                        gradients[iak][0] -= gx * scale;
+                        gradients[iak][1] -= gy * scale;
+                        gradients[iak][2] -= gz * scale;
+
+                        gradients[ial][0] += gx * scale;
+                        gradients[ial][1] += gy * scale;
+                        gradients[ial][2] += gz * scale;
+                    } else {
+                        let sigma2 = 0.5 * (sk.area + sl.area).max(1e-4) / fdiagr2;
+                        let eff_d2 = dist2 + sigma2;
+                        let eff_d3 = eff_d2 * eff_d2.sqrt();
+                        let ff = qsk * qsl * (-A0_EV) / (eff_d3 * fepsi);
 
                         gradients[iak][0] -= dx * ff;
                         gradients[iak][1] -= dy * ff;

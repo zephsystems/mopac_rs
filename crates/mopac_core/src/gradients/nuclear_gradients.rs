@@ -396,9 +396,13 @@ pub fn compute_cartesian_gradients_with_options(
         return;
     }
 
-    // MOPAC dcart.F90 step size: chnge = 1.0D-4 Angstroms
+    // MOPAC dcart.F90 step size: chnge = 1.0D-4 Angstroms (non-NDDO fallback)
+    // Optimal f64 radial step for strictly 2-center local Cl3Rotor path: 1.0e-5 Angstroms
+    // (component-separated subtraction eliminates long-range Coulomb cancellation; O(delta^2) < 2.2e-7).
     let delta = 1.0e-4;
     let inv_2delta = 1.0 / (2.0 * delta);
+    let delta_r_cl3 = 1.0e-5;
+    let inv_2delta_r_cl3 = 1.0 / (2.0 * delta_r_cl3);
     let num_pairs = (natoms * (natoms - 1)) / 2;
 
     if num_pairs >= 16 && rayon::current_num_threads() > 1 {
@@ -410,19 +414,55 @@ pub fn compute_cartesian_gradients_with_options(
         }
 
         let batch_ref: &MolecularBatch = batch;
-        let pair_grads: Vec<[f64; 3]> = pair_indices
-            .par_iter()
-            .map_init(DiatomicGradScratch::new, |scratch, &(a, b)| {
-                eval_rhf_pair_gradient(
-                    a, b, batch_ref, model, density, use_nddo, delta, inv_2delta, scratch,
-                )
-            })
-            .collect();
+        let pair_grads: Vec<[f64; 3]> = if use_nddo {
+            pair_indices
+                .par_iter()
+                .map(|&(a, b)| {
+                    crate::gradients::local_cl3_dcart::eval_rhf_pair_gradient_nddo_local_cl3(
+                        a,
+                        b,
+                        batch_ref,
+                        model,
+                        density,
+                        delta_r_cl3,
+                        inv_2delta_r_cl3,
+                    )
+                })
+                .collect()
+        } else {
+            pair_indices
+                .par_iter()
+                .map_init(DiatomicGradScratch::new, |scratch, &(a, b)| {
+                    eval_rhf_pair_gradient(
+                        a, b, batch_ref, model, density, false, delta, inv_2delta, scratch,
+                    )
+                })
+                .collect()
+        };
 
         for (&(a, b), g_pair) in pair_indices.iter().zip(pair_grads.iter()) {
             for k in 0..3 {
                 gradients[a][k] += g_pair[k];
                 gradients[b][k] -= g_pair[k];
+            }
+        }
+    } else if use_nddo {
+        for a in 0..natoms {
+            for b in (a + 1)..natoms {
+                let g_pair =
+                    crate::gradients::local_cl3_dcart::eval_rhf_pair_gradient_nddo_local_cl3(
+                        a,
+                        b,
+                        batch,
+                        model,
+                        density,
+                        delta_r_cl3,
+                        inv_2delta_r_cl3,
+                    );
+                for (k, &val) in g_pair.iter().enumerate() {
+                    gradients[a][k] += val;
+                    gradients[b][k] -= val;
+                }
             }
         }
     } else {
@@ -435,7 +475,7 @@ pub fn compute_cartesian_gradients_with_options(
                     batch,
                     model,
                     density,
-                    use_nddo,
+                    false,
                     delta,
                     inv_2delta,
                     &mut scratch,
@@ -450,6 +490,65 @@ pub fn compute_cartesian_gradients_with_options(
 
     // Translational invariance correction: project out any residual center-of-mass drift
     project_translational_drift(gradients);
+}
+
+/// Reference 6-point Cartesian finite-difference `dcart` with configurable step size `delta` (Å),
+/// retained for exact parity auditing against [`compute_cartesian_gradients_with_options`].
+pub fn compute_cartesian_gradients_numeric_6pt_with_delta(
+    batch: &mut MolecularBatch,
+    model: &dyn ParameterModel,
+    density: &AlignedMatrix<f64>,
+    _ws: &mut GradientWorkspace,
+    gradients: &mut [[f64; 3]],
+    use_nddo: bool,
+    delta: f64,
+) {
+    let natoms = batch.natoms;
+    assert_eq!(gradients.len(), natoms);
+    for g in gradients.iter_mut() {
+        *g = [0.0, 0.0, 0.0];
+    }
+    if natoms <= 1 {
+        return;
+    }
+    let inv_2delta = 1.0 / (2.0 * delta);
+    let mut pair_indices = Vec::with_capacity((natoms * (natoms - 1)) / 2);
+    for a in 0..natoms {
+        for b in (a + 1)..natoms {
+            pair_indices.push((a, b));
+        }
+    }
+    let batch_ref: &MolecularBatch = batch;
+    let pair_grads: Vec<[f64; 3]> = pair_indices
+        .par_iter()
+        .map_init(DiatomicGradScratch::new, |scratch, &(a, b)| {
+            eval_rhf_pair_gradient(
+                a, b, batch_ref, model, density, use_nddo, delta, inv_2delta, scratch,
+            )
+        })
+        .collect();
+    for (&(a, b), g_pair) in pair_indices.iter().zip(pair_grads.iter()) {
+        for k in 0..3 {
+            gradients[a][k] += g_pair[k];
+            gradients[b][k] -= g_pair[k];
+        }
+    }
+    project_translational_drift(gradients);
+}
+
+/// Reference 6-point Cartesian finite-difference `dcart` ($\delta = 10^{-4}\text{ \AA}$)
+/// retained for exact parity auditing against [`compute_cartesian_gradients_with_options`].
+pub fn compute_cartesian_gradients_numeric_6pt_reference(
+    batch: &mut MolecularBatch,
+    model: &dyn ParameterModel,
+    density: &AlignedMatrix<f64>,
+    ws: &mut GradientWorkspace,
+    gradients: &mut [[f64; 3]],
+    use_nddo: bool,
+) {
+    compute_cartesian_gradients_numeric_6pt_with_delta(
+        batch, model, density, ws, gradients, use_nddo, 1.0e-4,
+    );
 }
 
 /// Compute Cartesian nuclear energy gradients $\nabla E$ in **eV / Å** using monopole approximation.
@@ -474,29 +573,35 @@ pub fn compute_cartesian_gradients_full(
     use_nddo: bool,
     cosmo: Option<&crate::solvation::CosmoState>,
 ) {
+    compute_cartesian_gradients_with_solvation(
+        batch, model, density, ws, gradients, use_nddo, cosmo, None,
+    );
+}
+
+/// Compute Cartesian nuclear energy gradients $\nabla E$ in **eV / Å** with optional NDDO multipoles
+/// and optional COSMO or smooth radial GB / ALPB implicit solvation gradients.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_cartesian_gradients_with_solvation(
+    batch: &mut MolecularBatch,
+    model: &dyn ParameterModel,
+    density: &AlignedMatrix<f64>,
+    ws: &mut GradientWorkspace,
+    gradients: &mut [[f64; 3]],
+    use_nddo: bool,
+    cosmo: Option<&crate::solvation::CosmoState>,
+    gbsa: Option<&crate::solvation::GbsaState>,
+) {
     compute_cartesian_gradients_with_options(batch, model, density, ws, gradients, use_nddo);
 
     if let Some(cs) = cosmo {
         cs.compute_dielectric_gradients(batch, model, density, gradients);
+    }
+    if let Some(gs) = gbsa {
+        gs.compute_dielectric_gradients(batch, density, gradients);
+    }
 
-        // Project out any translational drift
-        let natoms = batch.natoms;
-        let mut sum_gx = 0.0;
-        let mut sum_gy = 0.0;
-        let mut sum_gz = 0.0;
-        for g in gradients.iter() {
-            sum_gx += g[0];
-            sum_gy += g[1];
-            sum_gz += g[2];
-        }
-        let mean_gx = sum_gx / (natoms as f64);
-        let mean_gy = sum_gy / (natoms as f64);
-        let mean_gz = sum_gz / (natoms as f64);
-        for g in gradients.iter_mut() {
-            g[0] -= mean_gx;
-            g[1] -= mean_gy;
-            g[2] -= mean_gz;
-        }
+    if cosmo.is_some() || gbsa.is_some() {
+        project_translational_drift(gradients);
     }
 }
 
@@ -737,5 +842,180 @@ mod tests {
             "UHF single-thread vs parallel gradient mismatch: {:e}",
             max_u_diff
         );
+    }
+
+    #[test]
+    fn test_local_cl3_dcart_parity_vs_6pt_reference_sp_and_d_orbitals() {
+        use crate::parameters::pm6::Pm6Model;
+        use crate::parameters::pm7::Pm7Model;
+
+        let cases: Vec<(&str, Vec<u8>, Vec<[f64; 3]>, Box<dyn ParameterModel>)> = vec![
+            (
+                "H2O_PM6_tilted",
+                vec![8, 1, 1],
+                vec![
+                    [0.123, -0.456, 0.789],
+                    [0.880, 0.130, 0.710],
+                    [-0.410, -0.320, 1.560],
+                ],
+                Box::new(Pm6Model),
+            ),
+            (
+                "CH3SH_PM6_3D",
+                vec![16, 6, 1, 1, 1, 1],
+                vec![
+                    [0.11, -0.22, 0.33],
+                    [1.72, 0.55, 0.89],
+                    [-0.45, 0.84, -0.17],
+                    [2.41, -0.15, 1.38],
+                    [1.56, 1.38, 1.59],
+                    [2.21, 0.96, 0.01],
+                ],
+                Box::new(Pm6Model),
+            ),
+            (
+                "CH3SH_PM6_planar_and_antiparallel",
+                vec![16, 6, 1, 1, 1, 1],
+                vec![
+                    [0.0, 0.0, 1.82],
+                    [0.0, 0.0, 0.0], // S -> C strictly antiparallel u_z = -1
+                    [1.33, 0.0, 1.82], // S -> H strictly planar dz = 0
+                    [0.98, 0.31, -0.39],
+                    [-0.51, 0.89, -0.39],
+                    [-0.47, -0.89, -0.39],
+                ],
+                Box::new(Pm6Model),
+            ),
+            (
+                "CH3SH_PM7_3D",
+                vec![16, 6, 1, 1, 1, 1],
+                vec![
+                    [0.11, -0.22, 0.33],
+                    [1.72, 0.55, 0.89],
+                    [-0.45, 0.84, -0.17],
+                    [2.41, -0.15, 1.38],
+                    [1.56, 1.38, 1.59],
+                    [2.21, 0.96, 0.01],
+                ],
+                Box::new(Pm7Model),
+            ),
+            (
+                "DMDS_S2_dd_PM6",
+                vec![16, 16, 6, 6, 1, 1, 1, 1, 1, 1],
+                vec![
+                    [0.15, -0.30, 1.02],
+                    [-0.25, 0.41, -0.95],
+                    [1.81, 0.20, 1.48],
+                    [-1.78, -0.45, -1.25],
+                    [2.51, -0.61, 1.24],
+                    [1.85, 0.45, 2.55],
+                    [2.09, 1.08, 0.90],
+                    [-2.50, 0.29, -1.62],
+                    [-1.62, -1.27, -1.96],
+                    [-2.17, -0.87, -0.32],
+                ],
+                Box::new(Pm6Model),
+            ),
+        ];
+
+        for (name, z, coords, model) in &cases {
+            let mut batch_new = MolecularBatch::new_for_model(z.clone(), coords, model.as_ref());
+            let mut batch_ref = batch_new.clone();
+            let mut ws = ScfWorkspace::allocate(batch_new.norbs);
+            let scf_opts = ScfOptions {
+                use_nddo: true,
+                max_iter: 120,
+                ..Default::default()
+            };
+            let res = run_rhf_scf_with_options(&batch_new, model.as_ref(), &mut ws, &scf_opts);
+            assert!(res.converged, "{name}: SCF failed to converge");
+
+            let mut g_new = vec![[0.0f64; 3]; batch_new.natoms];
+            let mut g_ref_1e4 = vec![[0.0f64; 3]; batch_ref.natoms];
+            let mut g_ref_rich = vec![[0.0f64; 3]; batch_ref.natoms];
+            let mut gws = GradientWorkspace::allocate(batch_new.norbs);
+
+            compute_cartesian_gradients_with_options(
+                &mut batch_new,
+                model.as_ref(),
+                &ws.density,
+                &mut gws,
+                &mut g_new,
+                true,
+            );
+            compute_cartesian_gradients_numeric_6pt_reference(
+                &mut batch_ref,
+                model.as_ref(),
+                &ws.density,
+                &mut gws,
+                &mut g_ref_1e4,
+                true,
+            );
+            // 4th-order Richardson extrapolation oracle: (4 * D(5e-5) - D(1e-4)) / 3
+            // Eliminates O(h^2) truncation while keeping h large enough for ~1e-8 roundoff!
+            {
+                let h1 = 5.0e-5;
+                let inv_2h1 = 1.0 / (2.0 * h1);
+                let mut g_h1 = vec![[0.0f64; 3]; batch_ref.natoms];
+                let mut scratch = DiatomicGradScratch::new();
+                for a in 0..batch_ref.natoms {
+                    for b in (a + 1)..batch_ref.natoms {
+                        let gp = eval_rhf_pair_gradient(
+                            a,
+                            b,
+                            &batch_ref,
+                            model.as_ref(),
+                            &ws.density,
+                            true,
+                            h1,
+                            inv_2h1,
+                            &mut scratch,
+                        );
+                        for k in 0..3 {
+                            g_h1[a][k] += gp[k];
+                            g_h1[b][k] -= gp[k];
+                        }
+                    }
+                }
+                project_translational_drift(&mut g_h1);
+                for i in 0..batch_ref.natoms {
+                    for k in 0..3 {
+                        g_ref_rich[i][k] = (4.0 * g_h1[i][k] - g_ref_1e4[i][k]) / 3.0;
+                    }
+                }
+            }
+
+            let mut max_err_1e4 = 0.0f64;
+            let mut max_err_rich = 0.0f64;
+            let mut max_ref_1e4_err = 0.0f64;
+            let mut worst_atom = 0usize;
+            let mut worst_comp = 0usize;
+            for i in 0..batch_new.natoms {
+                for k in 0..3 {
+                    let e4 = (g_new[i][k] - g_ref_1e4[i][k]).abs() * EV_TO_KCAL_MOL;
+                    let er = (g_new[i][k] - g_ref_rich[i][k]).abs() * EV_TO_KCAL_MOL;
+                    let r4 = (g_ref_1e4[i][k] - g_ref_rich[i][k]).abs() * EV_TO_KCAL_MOL;
+                    max_err_1e4 = max_err_1e4.max(e4);
+                    max_ref_1e4_err = max_ref_1e4_err.max(r4);
+                    if er > max_err_rich {
+                        max_err_rich = er;
+                        worst_atom = i;
+                        worst_comp = k;
+                    }
+                }
+            }
+            println!(
+                "[Cl3 dcart parity] {name:<34} vs_6pt(1e-4)={:.3e} | vs_exact(Rich)={:.3e} | 6pt(1e-4)_err={:.3e} kcal/(mol*A) (worst atom={worst_atom} Z={} comp={worst_comp})",
+                max_err_1e4,
+                max_err_rich,
+                max_ref_1e4_err,
+                z[worst_atom],
+            );
+            assert!(
+                max_err_rich < 1e-6,
+                "{name}: Cl3 dcart gradient mismatch vs Richardson exact oracle {:.3e} >= 1e-6 kcal/(mol*A)",
+                max_err_rich
+            );
+        }
     }
 }

@@ -5,6 +5,12 @@
 //! $V^{-1/2} (V^{-1/2})^T = V^{-1}$.
 
 use crate::types::AlignedMatrix;
+use faer::Par;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltError, LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::mat::MatMut;
 
 /// Error returned when metric matrix is not positive-definite.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +37,36 @@ impl std::error::Error for MetricDefinitenessError {}
 pub fn cholesky_decompose(a: &mut AlignedMatrix<f64>) -> Result<(), MetricDefinitenessError> {
     let n = a.rows;
     assert_eq!(a.cols, n, "Matrix must be square");
+
+    if n >= 48 {
+        let par = if n >= 128 { Par::rayon(0) } else { Par::Seq };
+        let mut a_mut = MatMut::from_row_major_slice_mut(&mut a.data[..], n, n);
+        let req = cholesky_in_place_scratch::<f64>(n, par, Default::default());
+        let mut buf = MemBuffer::new(req);
+        let stack = MemStack::new(&mut buf);
+        match cholesky_in_place(
+            a_mut.as_mut(),
+            LltRegularization::default(),
+            par,
+            stack,
+            Default::default(),
+        ) {
+            Ok(_) => {
+                // Zero strictly upper triangle to preserve exact contract
+                for i in 0..n {
+                    let row = a.row_mut(i);
+                    row[(i + 1)..n].fill(0.0);
+                }
+                return Ok(());
+            }
+            Err(LltError::NonPositivePivot { index }) => {
+                return Err(MetricDefinitenessError {
+                    failed_index: index,
+                    pivot_value: a.get(index, index),
+                });
+            }
+        }
+    }
 
     for j in 0..n {
         let mut d = a.get(j, j);

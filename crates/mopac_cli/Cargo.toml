@@ -14,6 +14,10 @@ readme = "../../README.md"
 name = "mopac"
 path = "src/main.rs"
 
+[features]
+default = []
+versor = ["mopac_core/versor"]
+
 [dependencies]
 mopac_core = { path = "../mopac_core", version = "0.2.0" }
 mopac_gpu = { path = "../mopac_gpu", version = "0.2.0" }

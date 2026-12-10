@@ -102,3 +102,174 @@ pub fn export_mvs_session(
 
     Ok(mvs_json)
 }
+
+fn escape_json_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Export a MolViewSpec (MVS v1.8) declarative JSON scene binding a topology file (`.pdb` / `.cif`)
+/// with a binary coordinate trajectory (`.dcd`), rendering the polymer backbone as a translucent
+/// `cartoon` while highlighting and focusing `active_site_residues` (`(auth_asym_id, auth_seq_id)`)
+/// in `ball_and_stick` with `element-symbol` coloring.
+pub fn export_mvs_trajectory_scene(
+    topology_filename: &str,
+    topology_format: &str,
+    trajectory_filename: &str,
+    active_site_residues: &[(&str, i32)],
+    backbone_opacity: f64,
+) -> Result<String, String> {
+    if topology_filename.trim().is_empty() {
+        return Err("Topology filename cannot be empty in MVS trajectory scene".to_string());
+    }
+    if trajectory_filename.trim().is_empty() {
+        return Err("Trajectory filename cannot be empty in MVS trajectory scene".to_string());
+    }
+
+    let topo_fmt = topology_format.to_ascii_lowercase();
+    let valid_topo_fmt = match topo_fmt.as_str() {
+        "pdb" | "cif" | "mmcif" | "psf" => topo_fmt.as_str(),
+        _ => {
+            return Err(format!(
+                "Unsupported topology format '{}' for MVS trajectory scene",
+                topology_format
+            ));
+        }
+    };
+
+    let opacity_clamped = backbone_opacity.clamp(0.05, 1.0);
+    let escaped_topo = escape_json_str(topology_filename);
+    let escaped_traj = escape_json_str(trajectory_filename);
+
+    let site_selector = if active_site_residues.is_empty() {
+        "\"all\"".to_string()
+    } else {
+        let entries: Vec<String> = active_site_residues
+            .iter()
+            .map(|(chain, res_id)| {
+                format!(
+                    "{{\n                        \"auth_asym_id\": \"{}\",\n                        \"auth_seq_id\": {}\n                      }}",
+                    escape_json_str(chain),
+                    res_id
+                )
+            })
+            .collect();
+        format!("[\n                      {}\n                    ]", entries.join(",\n                      "))
+    };
+
+    let mvs_json = format!(
+        r##"{{
+  "kind": "single",
+  "metadata": {{
+    "version": "1.8",
+    "generator": "mopac_rs"
+  }},
+  "root": {{
+    "kind": "root",
+    "children": [
+      {{
+        "kind": "download",
+        "params": {{
+          "url": "{escaped_traj}"
+        }},
+        "children": [
+          {{
+            "kind": "parse",
+            "params": {{
+              "format": "dcd"
+            }},
+            "children": [
+              {{
+                "kind": "coordinates",
+                "params": {{}},
+                "ref": "trajectory-coords"
+              }}
+            ]
+          }}
+        ]
+      }},
+      {{
+        "kind": "download",
+        "params": {{
+          "url": "{escaped_topo}"
+        }},
+        "children": [
+          {{
+            "kind": "parse",
+            "params": {{
+              "format": "{valid_topo_fmt}"
+            }},
+            "children": [
+              {{
+                "kind": "structure",
+                "params": {{
+                  "type": "model",
+                  "coordinates_ref": "trajectory-coords"
+                }},
+                "children": [
+                  {{
+                    "kind": "component",
+                    "params": {{
+                      "selector": "polymer"
+                    }},
+                    "children": [
+                      {{
+                        "kind": "representation",
+                        "params": {{
+                          "type": "cartoon"
+                        }},
+                        "children": [
+                          {{
+                            "kind": "opacity",
+                            "params": {{
+                              "opacity": {opacity_clamped:.2}
+                            }}
+                          }},
+                          {{
+                            "kind": "color",
+                            "params": {{
+                              "color": "#8fa3b0"
+                            }}
+                          }}
+                        ]
+                      }}
+                    ]
+                  }},
+                  {{
+                    "kind": "component",
+                    "params": {{
+                      "selector": {site_selector}
+                    }},
+                    "children": [
+                      {{
+                        "kind": "representation",
+                        "params": {{
+                          "type": "ball_and_stick"
+                        }},
+                        "children": [
+                          {{
+                            "kind": "color",
+                            "params": {{
+                              "color": "element-symbol"
+                            }}
+                          }}
+                        ]
+                      }},
+                      {{
+                        "kind": "focus",
+                        "params": {{}}
+                      }}
+                    ]
+                  }}
+                ]
+              }}
+            ]
+          }}
+        ]
+      }}
+    ]
+  }}
+}}"##
+    );
+
+    Ok(mvs_json)
+}

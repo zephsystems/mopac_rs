@@ -243,6 +243,18 @@ impl CosmoCavity {
             *srad_i = cosmo_atomic_radius(batch.atomic_numbers[i]);
         }
 
+        #[cfg(feature = "versor")]
+        let sas_spheres: Vec<versorc_math::CgaSphere64> = (0..natoms)
+            .map(|k| {
+                versorc_math::CgaSphere64::new(
+                    coord[k][0],
+                    coord[k][1],
+                    coord[k][2],
+                    srad[k] + r_solv,
+                )
+            })
+            .collect();
+
         // 3. Find neighbor lists (lipa) for each atom: atoms within (r_i + r_j + 2*rsolv)
         let mut lipa = vec![Vec::new(); natoms];
         for i in 0..natoms {
@@ -320,6 +332,17 @@ impl CosmoCavity {
                 ];
 
                 let mut accessible = true;
+                #[cfg(feature = "versor")]
+                {
+                    let p_cga = versorc_math::CgaPoint64::from_euclidean(xx[0], xx[1], xx[2]);
+                    for &k in &lipa[i] {
+                        if sas_spheres[k].contains_point(&p_cga) {
+                            accessible = false;
+                            break;
+                        }
+                    }
+                }
+                #[cfg(not(feature = "versor"))]
                 for &k in &lipa[i] {
                     let dx = xx[0] - coord[k][0];
                     let dy = xx[1] - coord[k][1];
@@ -533,6 +556,80 @@ impl CosmoCavity {
                 let mut is_open = Vec::new();
                 let mut ntrp2 = 0;
 
+                #[cfg(feature = "versor")]
+                {
+                    if let Some(c12) =
+                        versorc_math::CgaSphere64::intersect_sphere(&sas_spheres[ia], &sas_spheres[ib])
+                    {
+                        for &ic in &lipa[ia] {
+                            if ic == ib {
+                                continue;
+                            }
+                            let (pts_opt, overlaps_interior) =
+                                c12.intersect_sphere_with_status(&sas_spheres[ic]);
+                            if overlaps_interior {
+                                ntrp2 += 2;
+                            }
+                            if let Some(pts) = pts_opt {
+                                for trp_cga in pts {
+                                    let mut occluded = false;
+                                    for &k in &lipa[ia] {
+                                        if k != ib
+                                            && k != ic
+                                            && sas_spheres[k].contains_point(&trp_cga)
+                                        {
+                                            occluded = true;
+                                            break;
+                                        }
+                                    }
+                                    if !occluded {
+                                        let trp = [trp_cga.x, trp_cga.y, trp_cga.z];
+                                        let spx = rvx[0] * (trp[0] - xd[0])
+                                            + rvx[1] * (trp[1] - xd[1])
+                                            + rvx[2] * (trp[2] - xd[2]);
+                                        let spy = rvy[0] * (trp[0] - xd[0])
+                                            + rvy[1] * (trp[1] - xd[1])
+                                            + rvy[2] * (trp[2] - xd[2]);
+                                        phiset.push(spy.atan2(spx));
+
+                                        let sp_dir = (-spy * rvx[0] + spx * rvy[0])
+                                            * (trp[0] - coord[ic][0])
+                                            + (-spy * rvx[1] + spx * rvy[1])
+                                                * (trp[1] - coord[ic][1])
+                                            + (-spy * rvx[2] + spx * rvy[2])
+                                                * (trp[2] - coord[ic][2]);
+                                        is_open.push(if sp_dir < 0.0 { -1 } else { 1 });
+
+                                        let mut ee = [[0.0f64; 3]; 3];
+                                        for ix in 0..3 {
+                                            ee[0][ix] = trp[ix]
+                                                + r_solv / srad[ia] * (coord[ia][ix] - trp[ix]);
+                                            ee[1][ix] = trp[ix]
+                                                + r_solv / srad[ib] * (coord[ib][ix] - trp[ix]);
+                                            ee[2][ix] = trp[ix]
+                                                + r_solv / srad[ic] * (coord[ic][ix] - trp[ix]);
+                                        }
+                                        let dac = (ee[0][0] - ee[2][0]).powi(2)
+                                            + (ee[0][1] - ee[2][1]).powi(2)
+                                            + (ee[0][2] - ee[2][2]).powi(2);
+                                        let dbc = (ee[1][0] - ee[2][0]).powi(2)
+                                            + (ee[1][1] - ee[2][1]).powi(2)
+                                            + (ee[1][2] - ee[2][2]).powi(2);
+                                        let sp_tri = (ee[0][0] - ee[2][0]) * (ee[1][0] - ee[2][0])
+                                            + (ee[0][1] - ee[2][1]) * (ee[1][0] - ee[2][1])
+                                            + (ee[0][2] - ee[2][2]) * (ee[1][2] - ee[2][2]);
+                                        let tar =
+                                            0.8 * (dac * dbc - sp_tri * sp_tri).max(0.0).sqrt()
+                                                / 12.0;
+                                        tarset.push(tar);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                #[cfg(not(feature = "versor"))]
                 for &ic in &lipa[ia] {
                     if ic == ib {
                         continue;
@@ -1016,5 +1113,40 @@ mod tests {
                 seg.area
             );
         }
+    }
+
+    #[test]
+    fn test_cosmo_cavity_benzene_aspirin_and_collinear_co2_invariants() {
+        // 1. Collinear CO2 (stresses u2 < 1e-24 collinear 3-sphere intersection in surclo)
+        let co2_z = vec![6, 8, 8];
+        let co2_coords = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 1.16], [0.0, 0.0, -1.16]];
+        let co2_cav = CosmoCavity::construct(&MolecularBatch::new(co2_z, &co2_coords), 1.3);
+        assert!(co2_cav.num_segments() > 20);
+        assert!(co2_cav.total_area_angstrom2.is_finite() && co2_cav.total_area_angstrom2 > 30.0);
+        assert!(co2_cav.total_volume_angstrom3.is_finite() && co2_cav.total_volume_angstrom3 > 15.0);
+
+        // 2. Benzene (12 atoms, planar symmetry)
+        let mut benz_z = Vec::with_capacity(12);
+        let mut benz_coords = Vec::with_capacity(12);
+        for i in 0..6 {
+            let th = (i as f64) * std::f64::consts::PI / 3.0;
+            benz_z.push(6);
+            benz_coords.push([1.397 * th.cos(), 1.397 * th.sin(), 0.0]);
+        }
+        for i in 0..6 {
+            let th = (i as f64) * std::f64::consts::PI / 3.0;
+            benz_z.push(1);
+            benz_coords.push([2.487 * th.cos(), 2.487 * th.sin(), 0.0]);
+        }
+        let benz_cav = CosmoCavity::construct(&MolecularBatch::new(benz_z, &benz_coords), 1.3);
+        assert!(benz_cav.num_segments() > 100);
+        assert!(
+            benz_cav.total_area_angstrom2.is_finite() && benz_cav.total_area_angstrom2 > 100.0
+        );
+        assert!(
+            benz_cav.total_volume_angstrom3.is_finite() && benz_cav.total_volume_angstrom3 > 50.0,
+            "unexpected benzene volume: {}",
+            benz_cav.total_volume_angstrom3
+        );
     }
 }

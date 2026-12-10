@@ -499,4 +499,19 @@ fn test_adversarial_mvs_special_characters_and_escaping() {
     assert!(export_mvs_session("test.xyz", "xyz", 0.35).is_err());
     // Empty filename must error cleanly
     assert!(export_mvs_session("   ", "pdb", 0.35).is_err());
+
+    let traj_mvs = export_mvs_trajectory_scene(
+        "system_init.pdb",
+        "pdb",
+        "trajectory.dcd",
+        &[("B", 1), ("B", 6)],
+        0.30,
+    )
+    .unwrap();
+    assert!(traj_mvs.contains("\"coordinates_ref\": \"trajectory-coords\""));
+    assert!(traj_mvs.contains("\"format\": \"dcd\""));
+    assert!(traj_mvs.contains("\"type\": \"cartoon\""));
+    assert!(traj_mvs.contains("\"type\": \"ball_and_stick\""));
+    assert!(traj_mvs.contains("\"auth_seq_id\": 1"));
+    assert!(traj_mvs.contains("\"auth_seq_id\": 6"));
 }

@@ -266,14 +266,21 @@ pub fn run_rhf_soscf_with_options(
     assert_eq!(ws.norbs, norbs);
 
     let nocc = compute_rhf_nocc(batch, model, options.charge, norbs);
-    let (enuc, mut cosmo_state) = prepare_scf_hamiltonian(batch, model, ws, options);
+    let (enuc, mut cosmo_state, gbsa_state) = prepare_scf_hamiltonian(batch, model, ws, options);
     let mut soscf_ws = SoscfWorkspace::allocate(norbs);
 
     let has_warm_density =
         options.reuse_density && ws.density.data.iter().any(|&x| x.abs() > 1e-12);
     if has_warm_density {
         // Seed orthonormal MO coefficients aligned with the warm density matrix
-        assemble_scf_fock(batch, model, ws, options.use_nddo, &mut cosmo_state);
+        assemble_scf_fock(
+            batch,
+            model,
+            ws,
+            options.use_nddo,
+            &mut cosmo_state,
+            gbsa_state.as_ref(),
+        );
         diagonalize_symmetric_with_work(
             &ws.fock,
             &mut ws.tmp1,
@@ -298,8 +305,14 @@ pub fn run_rhf_soscf_with_options(
 
     for iter in 1..=options.max_iter {
         iters_done = iter;
-        if let Some(ediel) = assemble_scf_fock(batch, model, ws, options.use_nddo, &mut cosmo_state)
-        {
+        if let Some(ediel) = assemble_scf_fock(
+            batch,
+            model,
+            ws,
+            options.use_nddo,
+            &mut cosmo_state,
+            gbsa_state.as_ref(),
+        ) {
             last_diel_ev = Some(ediel);
         }
 
@@ -335,7 +348,14 @@ pub fn run_rhf_soscf_with_options(
     }
 
     // Final canonical Fock and orbital energies matching converged density
-    if let Some(ediel) = assemble_scf_fock(batch, model, ws, options.use_nddo, &mut cosmo_state) {
+    if let Some(ediel) = assemble_scf_fock(
+        batch,
+        model,
+        ws,
+        options.use_nddo,
+        &mut cosmo_state,
+        gbsa_state.as_ref(),
+    ) {
         last_diel_ev = Some(ediel);
     }
     diagonalize_symmetric_with_work(

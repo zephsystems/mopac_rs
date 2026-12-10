@@ -203,3 +203,29 @@ pub fn compute_mulliken_population<M: ?Sized + ParameterModel>(
         total_electrons,
     }
 }
+
+/// Fast $O(N_{\text{orbs}})$ zero-allocation NDDO Mulliken / ZDO net atomic charges
+/// matching OpenMOPAC `chrge.F90`:
+/// $$q_A = Z_{\text{core}, A} - \sum_{\mu \in A} P_{\mu\mu}$$
+#[inline]
+pub fn compute_nddo_atomic_charges<M: ?Sized + ParameterModel>(
+    batch: &MolecularBatch,
+    model: &M,
+    density: &AlignedMatrix<f64>,
+    out_charges: &mut [f64],
+) {
+    let natoms = batch.natoms;
+    assert_eq!(out_charges.len(), natoms);
+    for a in 0..natoms {
+        let z = batch.atomic_numbers[a];
+        let core_charge = model.get_element(z).map(|p| p.core_charge).unwrap_or(0.0);
+        let orb_start = batch.orbital_offsets[a];
+        let norb_a = batch.basis_types[a].num_orbitals();
+        let mut pop_a = 0.0;
+        for o in 0..norb_a {
+            let idx = orb_start + o;
+            pop_a += density.get(idx, idx);
+        }
+        out_charges[a] = core_charge - pop_a;
+    }
+}

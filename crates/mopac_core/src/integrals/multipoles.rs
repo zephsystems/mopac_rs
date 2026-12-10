@@ -422,9 +422,49 @@ pub struct DiatomicRotation3D {
     pub pp: [[[f64; 3]; 3]; 6],
 }
 
+#[inline]
+fn build_pp_from_p(p: &[[f64; 3]; 3]) -> [[[f64; 3]; 3]; 6] {
+    let mut pp = [[[0.0; 3]; 3]; 6];
+    for k in 0..3 {
+        pp[0][k][k] = p[k][0] * p[k][0];
+        pp[1][k][k] = p[k][1] * p[k][1];
+        pp[2][k][k] = p[k][2] * p[k][2];
+        pp[3][k][k] = p[k][0] * p[k][1];
+        pp[4][k][k] = p[k][0] * p[k][2];
+        pp[5][k][k] = p[k][1] * p[k][2];
+
+        if k > 0 {
+            for l in 0..k {
+                pp[0][k][l] = 2.0 * p[k][0] * p[l][0];
+                pp[1][k][l] = 2.0 * p[k][1] * p[l][1];
+                pp[2][k][l] = 2.0 * p[k][2] * p[l][2];
+                pp[3][k][l] = p[k][0] * p[l][1] + p[k][1] * p[l][0];
+                pp[4][k][l] = p[k][0] * p[l][2] + p[k][2] * p[l][0];
+                pp[5][k][l] = p[k][1] * p[l][2] + p[k][2] * p[l][1];
+            }
+        }
+    }
+    pp
+}
+
 impl DiatomicRotation3D {
-    /// Compute diatomic rotation matrix from vector $\vec{R}_{AB} = \vec{R}_B - \vec{R}_A$.
+    /// Compute diatomic rotation matrix from vector $\vec{R}_{AB} = \vec{R}_B - \vec{R}_A$
+    /// using the active compile-time backend (`versor` feature or Fortran classic baseline).
+    #[inline]
     pub fn new(dx: f64, dy: f64, dz: f64, r: f64) -> Self {
+        #[cfg(feature = "versor")]
+        {
+            Self::from_versor(dx, dy, dz, r)
+        }
+        #[cfg(not(feature = "versor"))]
+        {
+            Self::new_classic(dx, dy, dz, r)
+        }
+    }
+
+    /// Exact port of OpenMOPAC `rotate.F90` / `rotmat` using direction cosines and polar branch.
+    #[inline]
+    pub fn new_classic(dx: f64, dy: f64, dz: f64, r: f64) -> Self {
         let b = dx * dx + dy * dy;
         let sqb = b.sqrt();
         let sb = sqb / r;
@@ -443,10 +483,6 @@ impl DiatomicRotation3D {
             (ca, 0.0, cb)
         };
 
-        // 1-based Fortran indexing:
-        // p(1,1)=ca*sb, p(2,1)=ca*cb, p(3,1)=-sa
-        // p(1,2)=sa*sb, p(2,2)=sa*cb, p(3,2)=ca
-        // p(1,3)=cb,    p(2,3)=-sb,   p(3,3)=0
         let mut p = [[0.0; 3]; 3];
         p[0][0] = ca * sb;
         p[1][0] = ca * cb;
@@ -460,28 +496,55 @@ impl DiatomicRotation3D {
         p[1][2] = -sb;
         p[2][2] = 0.0;
 
-        let mut pp = [[[0.0; 3]; 3]; 6];
-        for k in 0..3 {
-            pp[0][k][k] = p[k][0] * p[k][0];
-            pp[1][k][k] = p[k][1] * p[k][1];
-            pp[2][k][k] = p[k][2] * p[k][2];
-            pp[3][k][k] = p[k][0] * p[k][1];
-            pp[4][k][k] = p[k][0] * p[k][2];
-            pp[5][k][k] = p[k][1] * p[k][2];
-
-            if k > 0 {
-                for l in 0..k {
-                    pp[0][k][l] = 2.0 * p[k][0] * p[l][0];
-                    pp[1][k][l] = 2.0 * p[k][1] * p[l][1];
-                    pp[2][k][l] = 2.0 * p[k][2] * p[l][2];
-                    pp[3][k][l] = p[k][0] * p[l][1] + p[k][1] * p[l][0];
-                    pp[4][k][l] = p[k][0] * p[l][2] + p[k][2] * p[l][0];
-                    pp[5][k][l] = p[k][1] * p[l][2] + p[k][2] * p[l][1];
-                }
-            }
-        }
-
+        let pp = build_pp_from_p(&p);
         Self { p, pp }
+    }
+
+    /// Trigonometry-free $\mathrm{Cl}(3,0)$ rotor construction via `versorc-math`.
+    #[cfg(feature = "versor")]
+    #[inline]
+    pub fn from_versor(dx: f64, dy: f64, dz: f64, r: f64) -> Self {
+        let p = versorc_math::rotor_basis::Cl3Rotor::mopac_p_from_vec_with_r(dx, dy, dz, r);
+        let pp = build_pp_from_p(&p);
+        Self { p, pp }
+    }
+}
+
+/// Zero-cost compile-time contract for rotating two-center local diatomic integrals
+/// into the molecular Cartesian frame.
+pub trait TwoCenterRotator {
+    /// Builds the 3D diatomic rotation frame for displacement `dr = r_b - r_a` with norm `r`.
+    fn compute_diatomic_rotation(dx: f64, dy: f64, dz: f64, r: f64) -> DiatomicRotation3D;
+
+    /// Transforms the 22 local-frame integrals (`repp`) into the 100-element molecular
+    /// two-electron integral block `out` for an $sp$-basis pair (`norb_a = 4, norb_b = 4`).
+    fn rotate_sp(dr: [f64; 3], local_integrals: &[f64; 22], out: &mut [f64; 100]) {
+        let r = (dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2]).sqrt();
+        let rot = Self::compute_diatomic_rotation(dr[0], dr[1], dr[2], r);
+        out.fill(0.0);
+        rotate_multipoles_to_w(4, 4, local_integrals, &rot, out);
+    }
+}
+
+/// Baseline rotator: exact port of OpenMOPAC `rotate.F90`.
+pub struct FortranClassicRotator;
+
+impl TwoCenterRotator for FortranClassicRotator {
+    #[inline]
+    fn compute_diatomic_rotation(dx: f64, dy: f64, dz: f64, r: f64) -> DiatomicRotation3D {
+        DiatomicRotation3D::new_classic(dx, dy, dz, r)
+    }
+}
+
+/// Versor rotator: trigonometry-free $\mathrm{Cl}(3,0)$ rotor via `versorc-math`.
+#[cfg(feature = "versor")]
+pub struct VersorRotator;
+
+#[cfg(feature = "versor")]
+impl TwoCenterRotator for VersorRotator {
+    #[inline]
+    fn compute_diatomic_rotation(dx: f64, dy: f64, dz: f64, r: f64) -> DiatomicRotation3D {
+        DiatomicRotation3D::from_versor(dx, dy, dz, r)
     }
 }
 
@@ -1129,6 +1192,23 @@ fn compute_diatomic_pair(
         }
 
         let mut rep = [0.0f64; 492];
+        #[cfg(feature = "versor")]
+        crate::integrals::d_orbitals::compute_reppd2_versor(
+            norb_a,
+            norb_b,
+            r_bohr,
+            &ri,
+            &po_a,
+            &ddp_a,
+            &po_b,
+            &ddp_b,
+            p_a.core_charge,
+            p_b.core_charge,
+            &mut rep,
+            &mut cored,
+            model.use_feathering(),
+        );
+        #[cfg(not(feature = "versor"))]
         crate::integrals::d_orbitals::compute_reppd2(
             norb_a,
             norb_b,
@@ -1178,12 +1258,22 @@ fn compute_diatomic_pair(
             cored[9][1] = cored[9][1] * const_val + (1.0 - const_val) * point_a;
         }
 
-        let mut logv = [[false; 45]; 45];
-        let mut v = [[0.0f64; 45]; 45];
-        crate::integrals::d_orbitals::tx(norb_a, norb_b, &rep, &mut logv, &mut v, &rot_d);
-
         let mut ww = [0.0f64; 2025];
-        crate::integrals::d_orbitals::rotatd_step2(norb_a, norb_b, &v, &logv, &rot_d, &mut ww);
+        #[cfg(feature = "versor")]
+        {
+            crate::integrals::d_orbitals::tx_rotatd_versor(
+                norb_a, norb_b, &rep, &rot_d, &mut ww,
+            );
+        }
+        #[cfg(not(feature = "versor"))]
+        {
+            let mut logv = [[false; 45]; 45];
+            let mut v = [[0.0f64; 45]; 45];
+            crate::integrals::d_orbitals::tx(norb_a, norb_b, &rep, &mut logv, &mut v, &rot_d);
+            crate::integrals::d_orbitals::rotatd_step2(
+                norb_a, norb_b, &v, &logv, &rot_d, &mut ww,
+            );
+        }
 
         if model.use_feathering() {
             let has_valence_d_a = crate::integrals::d_orbitals::get_iod(za) > 0;
@@ -2200,5 +2290,44 @@ mod tests {
             "Parallel UHF NDDO Fock diverged from serial: {:e}",
             max_u_diff
         );
+    }
+
+    #[cfg(feature = "versor")]
+    #[test]
+    fn test_versor_vs_fortran_classic_two_center_integral_parity() {
+        let model = crate::parameters::am1::Am1Model;
+        let p_c = DerivedMultipoleParams::from_element(&model.get_element(6).unwrap());
+        let p_o = DerivedMultipoleParams::from_element(&model.get_element(8).unwrap());
+
+        let dirs: [[f64; 3]; 7] = [
+            [0.0, 0.0, 1.8],
+            [0.0, 0.0, -1.8],
+            [1.4, 0.0, 0.0],
+            [0.0, -1.5, 0.0],
+            [1.23, -0.77, 1.95],
+            [-0.45, 0.92, -1.63],
+            [1e-9, -1e-9, -2.5],
+        ];
+        for dr in dirs {
+            let r = (dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2]).sqrt();
+            let sb = (dr[0] * dr[0] + dr[1] * dr[1]).sqrt() / r;
+            // Fortran classic snaps (ca, sa) when 0 < sb <= 1e-7 while retaining sb in p[0][0],
+            // whereas Cl3Rotor remains exact without a polar threshold.
+            let tol = if sb > 0.0 && sb <= 1e-7 { 1e-9 } else { 1e-12 };
+            let (ri, _) = compute_22_multipoles(&p_c, &p_o, r);
+            let mut out_classic = [0.0f64; 100];
+            let mut out_versor = [0.0f64; 100];
+            FortranClassicRotator::rotate_sp(dr, &ri, &mut out_classic);
+            VersorRotator::rotate_sp(dr, &ri, &mut out_versor);
+            for idx in 0..100 {
+                let diff = (out_classic[idx] - out_versor[idx]).abs();
+                assert!(
+                    diff < tol,
+                    "Two-center integral W[{idx}] diverged for dr={dr:?}: classic={} versor={} (diff={diff:e}, tol={tol:e})",
+                    out_classic[idx],
+                    out_versor[idx]
+                );
+            }
+        }
     }
 }

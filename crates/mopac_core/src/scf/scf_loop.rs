@@ -50,12 +50,24 @@ pub struct ScfOptions {
     pub charge: i32,
     /// COSMO implicit solvation model parameters (default: None)
     pub cosmo: Option<crate::solvation::CosmoParams>,
+    /// Smooth radial GB / ALPB implicit solvation parameters (default: None)
+    pub gbsa: Option<crate::solvation::GbsaParams>,
     /// Optional external electric field vector in eV / Angstrom (default: None)
     pub electric_field_ev_angstrom: Option<[f64; 3]>,
     /// Optional classical external point charges for QM/MM electrostatic embedding (default: None)
     pub external_charges: Option<Vec<crate::hamiltonian::external_charges::ExternalCharge>>,
     /// Reuse existing density in ws.density as warm start initial guess (default: false)
     pub reuse_density: bool,
+    /// Skip redundant post-convergence canonical Fock diagonalization (used by BOMD, where
+    /// only variational `total_energy_ev` and converged `ws.density` are needed; saves one
+    /// full $O(N^3)$ EVD per MD step with zero effect on energy or forces).
+    pub skip_final_canonical_diag: bool,
+    /// Orbital threshold at or above which closed-shell SCF automatically dispatches to $O(N)$
+    /// block-sparse Niklasson SP2 (`versorc_math::sp2::sp2_purify_bcsr_into`) instead of $O(N^3)$
+    /// `faer` eigendecomposition when `--features versor` is active (default: `1500`).
+    pub sp2_crossover_orbs: usize,
+    /// Block Frobenius-norm pruning threshold $\tau$ for block-sparse BCSR SP2 (default: `1e-8`).
+    pub sp2_block_tol: f64,
 }
 
 impl Default for ScfOptions {
@@ -69,9 +81,13 @@ impl Default for ScfOptions {
             use_nddo: true,
             charge: 0,
             cosmo: None,
+            gbsa: None,
             electric_field_ev_angstrom: None,
             external_charges: None,
             reuse_density: false,
+            skip_final_canonical_diag: false,
+            sp2_crossover_orbs: 1500,
+            sp2_block_tol: 1e-8,
         }
     }
 }
@@ -149,13 +165,17 @@ pub(crate) fn compute_rhf_nocc(
     nocc
 }
 
-/// Prepare nuclear core repulsion, optional COSMO state, and one-electron `H_core`.
+/// Prepare nuclear core repulsion, optional COSMO / GBSA solvation state, and one-electron `H_core`.
 pub(crate) fn prepare_scf_hamiltonian(
     batch: &MolecularBatch,
     model: &dyn ParameterModel,
     ws: &mut ScfWorkspace,
     options: &ScfOptions,
-) -> (f64, Option<crate::solvation::CosmoState>) {
+) -> (
+    f64,
+    Option<crate::solvation::CosmoState>,
+    Option<crate::solvation::GbsaState>,
+) {
     let mut enuc = compute_total_core_repulsion(batch, model);
 
     let cosmo_state = if let Some(cosmo_params) = options.cosmo {
@@ -164,8 +184,15 @@ pub(crate) fn prepare_scf_hamiltonian(
         None
     };
 
+    let gbsa_state = options
+        .gbsa
+        .map(|gbsa_params| crate::solvation::GbsaState::initialize(batch, model, gbsa_params));
+
     if let Some(ref cs) = cosmo_state {
         enuc += cs.e_nuc_diel_ev;
+    }
+    if let Some(ref gs) = gbsa_state {
+        enuc += gs.e_nuc_diel_ev;
     }
 
     if options.use_nddo {
@@ -188,6 +215,9 @@ pub(crate) fn prepare_scf_hamiltonian(
 
     if let Some(ref cs) = cosmo_state {
         cs.apply_nuclear_reaction_field_to_hcore(&mut ws.h_core);
+    }
+    if let Some(ref gs) = gbsa_state {
+        gs.apply_nuclear_reaction_field_to_hcore(batch, &mut ws.h_core);
     }
 
     if let Some(efield) = options.electric_field_ev_angstrom {
@@ -215,16 +245,17 @@ pub(crate) fn prepare_scf_hamiltonian(
         enuc += e_nuc_ext;
     }
 
-    (enuc, cosmo_state)
+    (enuc, cosmo_state, gbsa_state)
 }
 
-/// Assemble the closed-shell Fock matrix and optional COSMO electronic reaction field.
+/// Assemble the closed-shell Fock matrix and optional COSMO / GBSA electronic reaction field.
 pub(crate) fn assemble_scf_fock(
     batch: &MolecularBatch,
     model: &dyn ParameterModel,
     ws: &mut ScfWorkspace,
     use_nddo: bool,
     cosmo_state: &mut Option<crate::solvation::CosmoState>,
+    gbsa_state: Option<&crate::solvation::GbsaState>,
 ) -> Option<f64> {
     if use_nddo {
         crate::fock::fock_builder::build_fock_nddo_with_plan(
@@ -249,11 +280,17 @@ pub(crate) fn assemble_scf_fock(
         build_fock(batch, model, &ws.h_core, &ws.density, &mut ws.fock);
     }
 
+    let mut ediel_total = 0.0;
+    let mut has_diel = false;
     if let Some(cs) = cosmo_state.as_mut() {
-        Some(cs.apply_electronic_reaction_field_to_fock(&ws.density, &mut ws.fock))
-    } else {
-        None
+        ediel_total += cs.apply_electronic_reaction_field_to_fock(&ws.density, &mut ws.fock);
+        has_diel = true;
     }
+    if let Some(gs) = gbsa_state {
+        ediel_total += gs.apply_electronic_reaction_field_to_fock(batch, &ws.density, &mut ws.fock);
+        has_diel = true;
+    }
+    if has_diel { Some(ediel_total) } else { None }
 }
 
 /// Run a complete closed-shell (RHF) Self-Consistent Field calculation with explicit options.
@@ -265,13 +302,77 @@ pub fn run_rhf_scf_with_options(
     ws: &mut ScfWorkspace,
     options: &ScfOptions,
 ) -> ScfResult {
+    run_rhf_scf_with_options_and_solvation(batch, model, ws, options).0
+}
+
+/// Run a complete closed-shell (RHF) Self-Consistent Field calculation and return the
+/// initialized `CosmoState` (if `options.cosmo` is enabled).
+pub fn run_rhf_scf_with_options_and_cosmo_state(
+    batch: &MolecularBatch,
+    model: &dyn ParameterModel,
+    ws: &mut ScfWorkspace,
+    options: &ScfOptions,
+) -> (ScfResult, Option<crate::solvation::CosmoState>) {
+    let (res, cs, _gs) = run_rhf_scf_with_options_and_solvation(batch, model, ws, options);
+    (res, cs)
+}
+
+/// Run a complete closed-shell (RHF) Self-Consistent Field calculation and return both
+/// optional solvation states (`CosmoState`, `GbsaState`) for zero-rebuild nuclear gradients.
+pub fn run_rhf_scf_with_options_and_solvation(
+    batch: &MolecularBatch,
+    model: &dyn ParameterModel,
+    ws: &mut ScfWorkspace,
+    options: &ScfOptions,
+) -> (
+    ScfResult,
+    Option<crate::solvation::CosmoState>,
+    Option<crate::solvation::GbsaState>,
+) {
     assert_eq!(ws.norbs, batch.norbs);
 
     let nocc = compute_rhf_nocc(batch, model, options.charge, ws.norbs);
-    let (enuc, mut cosmo_state) = prepare_scf_hamiltonian(batch, model, ws, options);
+    let (enuc, mut cosmo_state, gbsa_state) = prepare_scf_hamiltonian(batch, model, ws, options);
+
+    #[cfg(feature = "versor")]
+    let use_sp2 = ws.norbs >= options.sp2_crossover_orbs
+        && options.sp2_block_tol > 0.0
+        && batch.natoms > 0
+        && ws.fock.rows == ws.norbs
+        && ws.fock.cols == ws.norbs
+        && ws.tmp1.rows == ws.norbs
+        && ws.tmp1.cols == ws.norbs;
+    #[cfg(not(feature = "versor"))]
+    let use_sp2 = false;
+
+    #[cfg(feature = "versor")]
+    let (sp2_offsets, mut sp2_ws) = if use_sp2 {
+        let mut offs = Vec::with_capacity(batch.natoms + 1);
+        for &off in &batch.orbital_offsets {
+            offs.push(off as u32);
+        }
+        offs.push(batch.norbs as u32);
+        let max_dim = batch
+            .basis_types
+            .iter()
+            .map(|b| b.num_orbitals())
+            .max()
+            .unwrap_or(1);
+        (
+            offs,
+            Some(versorc_math::sp2::BcsrSp2Workspace::new(
+                batch.natoms,
+                max_dim,
+            )),
+        )
+    } else {
+        (Vec::new(), None)
+    };
 
     // 4. Initial guess: Diagonalize H_core to generate initial molecular density P^(0),
     // respecting molecular symmetry and nodal structure across all conjugated and aromatic systems.
+    // For heavy elements or SP2 large-system regime (`use_sp2`), initialize diagonal `pdiag` (O(N_at))
+    // to avoid core collapse and skip an initial O(N^3) H_core diagonalization.
     let has_warm_density =
         options.reuse_density && ws.density.data.iter().any(|&x| x.abs() > 1e-12);
     if !has_warm_density {
@@ -279,7 +380,7 @@ pub fn run_rhf_scf_with_options(
             .atomic_numbers
             .iter()
             .any(|&z| z >= 9 && z != 10 && z != 18);
-        if has_heavy_element {
+        if has_heavy_element || use_sp2 {
             // Authentic OpenMOPAC initial guess (moldat.F90 lines 730-790, iter.F90 lines 182-188):
             // Initialize density matrix with atomic orbital populations pdiag to avoid unphysical
             // core collapse in heavy-atom molecules (Cl, Br, S, etc.).
@@ -336,6 +437,11 @@ pub fn run_rhf_scf_with_options(
         }
     }
 
+    #[cfg(feature = "versor")]
+    let mut sp2_fail_streak = 0usize;
+    #[cfg(feature = "versor")]
+    let mut sp2_latched_off = false;
+
     ws.diis.reset();
     let mut prev_energy = 0.0f64;
     let mut converged = false;
@@ -348,9 +454,15 @@ pub fn run_rhf_scf_with_options(
     for iter in 1..=options.max_iter {
         iters_done = iter;
 
-        // Build Fock matrix F = H_core + G(P) + optional COSMO reaction field
-        if let Some(ediel) = assemble_scf_fock(batch, model, ws, options.use_nddo, &mut cosmo_state)
-        {
+        // Build Fock matrix F = H_core + G(P) + optional COSMO/GBSA reaction field
+        if let Some(ediel) = assemble_scf_fock(
+            batch,
+            model,
+            ws,
+            options.use_nddo,
+            &mut cosmo_state,
+            gbsa_state.as_ref(),
+        ) {
             last_diel_ev = Some(ediel);
         }
 
@@ -391,16 +503,76 @@ pub fn run_rhf_scf_with_options(
             apply_level_shift(&mut ws.fock, &ws.density, eff_shift);
         }
 
-        // Diagonalize Fock matrix: F C = C epsilon using preallocated tmp2 workspace
-        diagonalize_symmetric_with_work(
-            &ws.fock,
-            &mut ws.tmp2,
-            &mut ws.eigenvalues,
-            &mut ws.eigenvectors,
-        );
+        // Obtain next idempotent density P_cand = 2 * theta(mu I - F) either via O(N) BCSR SP2
+        // (norbs >= sp2_crossover_orbs) or via O(N^3) faer symmetric eigendecomposition.
+        #[cfg(feature = "versor")]
+        let used_sp2_this_iter = if !sp2_latched_off {
+            if let Some(ref mut s_ws) = sp2_ws {
+                let sp2_cfg = versorc_math::sp2::Sp2Config {
+                    tau: options.sp2_block_tol,
+                    ..Default::default()
+                };
+                let sp2_diag = versorc_math::sp2::sp2_purify_bcsr_into(
+                    &ws.fock.data,
+                    &sp2_offsets,
+                    ws.norbs,
+                    nocc,
+                    &sp2_cfg,
+                    s_ws,
+                    &mut ws.tmp1.data,
+                );
+                if sp2_diag.converged {
+                    sp2_fail_streak = 0;
+                    true
+                } else {
+                    sp2_fail_streak += 1;
+                    if sp2_fail_streak >= 2 {
+                        // Small/collapsed HOMO-LUMO gap detected: latch to exact faer EVD
+                        // for the remainder of this SCF cycle to avoid paying SP2 + EVD twice.
+                        sp2_latched_off = true;
+                    }
+                    diagonalize_symmetric_with_work(
+                        &ws.fock,
+                        &mut ws.tmp2,
+                        &mut ws.eigenvalues,
+                        &mut ws.eigenvectors,
+                    );
+                    compute_density_matrix(&ws.eigenvectors, nocc, &mut ws.tmp1);
+                    false
+                }
+            } else {
+                diagonalize_symmetric_with_work(
+                    &ws.fock,
+                    &mut ws.tmp2,
+                    &mut ws.eigenvalues,
+                    &mut ws.eigenvectors,
+                );
+                compute_density_matrix(&ws.eigenvectors, nocc, &mut ws.tmp1);
+                false
+            }
+        } else {
+            diagonalize_symmetric_with_work(
+                &ws.fock,
+                &mut ws.tmp2,
+                &mut ws.eigenvalues,
+                &mut ws.eigenvectors,
+            );
+            compute_density_matrix(&ws.eigenvectors, nocc, &mut ws.tmp1);
+            false
+        };
+        #[cfg(feature = "versor")]
+        let _ = used_sp2_this_iter;
 
-        // Compute candidate new density into temporary buffer ws.tmp1
-        compute_density_matrix(&ws.eigenvectors, nocc, &mut ws.tmp1);
+        #[cfg(not(feature = "versor"))]
+        {
+            diagonalize_symmetric_with_work(
+                &ws.fock,
+                &mut ws.tmp2,
+                &mut ws.eigenvalues,
+                &mut ws.eigenvectors,
+            );
+            compute_density_matrix(&ws.eigenvectors, nocc, &mut ws.tmp1);
+        }
 
         // Check convergence matching OpenMOPAC iter.F90 SELCON / PL criteria
         let delta_e = (e_total - prev_energy).abs();
@@ -415,11 +587,17 @@ pub fn run_rhf_scf_with_options(
 
         // Strict convergence guards matching OpenMOPAC iter.F90 SELCON / PL criteria:
         // Eliminates premature 0.005 DIIS bypass; checks strict user-specified tolerances.
+        // Also includes non-lagging orbital-gradient bound |<[F,P], dP>| < energy_tol_ev so
+        // warm-started / XL-BOMD trajectories do not waste an extra diagonalization waiting
+        // for `prev_energy` (which lags `ws.tmp1` by one iteration).
         let e_converged = delta_e < options.energy_tol_ev && delta_p < (options.density_tol * 10.0);
         let consec_e_converged = consecutive_e_conv >= 2 && delta_p < (options.density_tol * 10.0);
         let p_converged = delta_p < options.density_tol && delta_e < (options.energy_tol_ev * 10.0);
+        let grad_p_converged = delta_p < (options.density_tol * 5.0)
+            && (diis_res.rms_error * delta_p) < options.energy_tol_ev
+            && diis_res.max_error < (options.density_tol * 200.0).max(5e-3);
 
-        if iter > 1 && (p_converged || e_converged || consec_e_converged) {
+        if iter > 1 && (p_converged || e_converged || consec_e_converged || grad_p_converged) {
             converged = true;
             ws.density.data.copy_from_slice(&ws.tmp1.data);
             break;
@@ -433,8 +611,9 @@ pub fn run_rhf_scf_with_options(
         }
 
         // Update density for next iteration
-        if diis_res.extrapolated || iter == 1 {
-            // In iteration 1 or under DIIS extrapolation, adopt the stationary solution directly
+        if diis_res.extrapolated || iter == 1 || diis_res.max_error < 1e-3 {
+            // In iteration 1, under DIIS extrapolation, or inside the local convergence basin,
+            // adopt the stationary solution directly without artificial linear damping.
             ws.density.data.copy_from_slice(&ws.tmp1.data);
         } else {
             // Linear damping fallback (e.g. iteration 1 or if DIIS reset)
@@ -455,28 +634,52 @@ pub fn run_rhf_scf_with_options(
 
     // Rebuild clean, unshifted canonical Fock matrix from final density P
     // to evaluate exact variational electronic energy E_elec = 0.5 * Tr[P (H + F)]
-    if let Some(ediel) = assemble_scf_fock(batch, model, ws, options.use_nddo, &mut cosmo_state) {
+    if let Some(ediel) = assemble_scf_fock(
+        batch,
+        model,
+        ws,
+        options.use_nddo,
+        &mut cosmo_state,
+        gbsa_state.as_ref(),
+    ) {
         last_diel_ev = Some(ediel);
     }
 
-    diagonalize_symmetric_with_work(
-        &ws.fock,
-        &mut ws.tmp2,
-        &mut ws.eigenvalues,
-        &mut ws.eigenvectors,
-    );
+    #[cfg(feature = "versor")]
+    let sp2_active_final = use_sp2 && !sp2_latched_off;
+    #[cfg(not(feature = "versor"))]
+    let sp2_active_final = false;
 
-    let homo = ws.eigenvalues[nocc - 1];
-    let lumo = if nocc < ws.norbs {
-        ws.eigenvalues[nocc]
+    let skip_final_diag = (options.skip_final_canonical_diag || sp2_active_final) && converged;
+    if !skip_final_diag {
+        diagonalize_symmetric_with_work(
+            &ws.fock,
+            &mut ws.tmp2,
+            &mut ws.eigenvalues,
+            &mut ws.eigenvectors,
+        );
+    }
+
+    let (homo, lumo) = if sp2_active_final && converged {
+        (0.0, 0.0)
     } else {
-        0.0
+        let homo = if nocc > 0 {
+            ws.eigenvalues[nocc - 1]
+        } else {
+            0.0
+        };
+        let lumo = if nocc < ws.norbs {
+            ws.eigenvalues[nocc]
+        } else {
+            0.0
+        };
+        (homo, lumo)
     };
 
     let e_elec_final = compute_electronic_energy(&ws.density, &ws.h_core, &ws.fock);
     let total_e = e_elec_final + enuc;
 
-    ScfResult {
+    let res = ScfResult {
         converged,
         iterations: iters_done,
         total_energy_ev: total_e,
@@ -486,7 +689,8 @@ pub fn run_rhf_scf_with_options(
         lumo_energy_ev: lumo,
         dielectric_energy_ev: last_diel_ev,
         density_change: last_delta_p,
-    }
+    };
+    (res, cosmo_state, gbsa_state)
 }
 
 /// Run a complete closed-shell (RHF) Self-Consistent Field calculation with standard defaults.
@@ -558,6 +762,7 @@ pub fn run_rhf_scf(
             electric_field_ev_angstrom: None,
             external_charges: None,
             reuse_density: false,
+            ..Default::default()
         },
     )
 }
@@ -663,6 +868,7 @@ pub fn run_rhf_scf_adaptive_with_nddo_cosmo_and_charge(
             electric_field_ev_angstrom: None,
             external_charges: None,
             reuse_density: false,
+            ..Default::default()
         },
         ScfOptions {
             max_iter: max_iter_per_stage * 2,
@@ -676,6 +882,7 @@ pub fn run_rhf_scf_adaptive_with_nddo_cosmo_and_charge(
             electric_field_ev_angstrom: None,
             external_charges: None,
             reuse_density: true,
+            ..Default::default()
         },
         ScfOptions {
             max_iter: max_iter_per_stage * 2,
@@ -689,6 +896,7 @@ pub fn run_rhf_scf_adaptive_with_nddo_cosmo_and_charge(
             electric_field_ev_angstrom: None,
             external_charges: None,
             reuse_density: true,
+            ..Default::default()
         },
         ScfOptions {
             max_iter: max_iter_per_stage * 2,
@@ -702,6 +910,7 @@ pub fn run_rhf_scf_adaptive_with_nddo_cosmo_and_charge(
             electric_field_ev_angstrom: None,
             external_charges: None,
             reuse_density: true,
+            ..Default::default()
         },
         ScfOptions {
             max_iter: max_iter_per_stage * 3,
@@ -715,6 +924,7 @@ pub fn run_rhf_scf_adaptive_with_nddo_cosmo_and_charge(
             electric_field_ev_angstrom: None,
             external_charges: None,
             reuse_density: true,
+            ..Default::default()
         },
     ];
 
@@ -820,6 +1030,7 @@ pub fn run_rhf_scf_adaptive_with_field(
             electric_field_ev_angstrom: Some(efield_ev_angstrom),
             external_charges: None,
             reuse_density: false,
+            ..Default::default()
         },
         ScfOptions {
             max_iter: max_iter_per_stage * 2,
@@ -833,6 +1044,7 @@ pub fn run_rhf_scf_adaptive_with_field(
             electric_field_ev_angstrom: Some(efield_ev_angstrom),
             external_charges: None,
             reuse_density: false,
+            ..Default::default()
         },
         ScfOptions {
             max_iter: max_iter_per_stage * 2,
@@ -846,6 +1058,7 @@ pub fn run_rhf_scf_adaptive_with_field(
             electric_field_ev_angstrom: Some(efield_ev_angstrom),
             external_charges: None,
             reuse_density: false,
+            ..Default::default()
         },
         ScfOptions {
             max_iter: max_iter_per_stage * 2,
@@ -859,6 +1072,7 @@ pub fn run_rhf_scf_adaptive_with_field(
             electric_field_ev_angstrom: Some(efield_ev_angstrom),
             external_charges: None,
             reuse_density: false,
+            ..Default::default()
         },
     ];
 

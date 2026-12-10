@@ -1596,6 +1596,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             use_nddo,
             scf_energy_tol: 1e-8,
             scf_density_tol: 1e-7,
+            ..Default::default()
         };
         let mut grad_ws = GradientWorkspace::allocate(batch.norbs);
         let mut drc_ws = DrcWorkspace::allocate(&batch);

@@ -12,9 +12,11 @@ pub mod mmcif;
 pub mod mvs;
 pub mod pdb;
 pub mod sdf;
+pub mod trajectory;
 
 pub use cube::*;
 pub use mmcif::*;
 pub use mvs::*;
 pub use pdb::*;
 pub use sdf::*;
+pub use trajectory::*;

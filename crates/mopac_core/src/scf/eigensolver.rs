@@ -6,6 +6,64 @@
 //! for tiny matrices ($N \le 12$).
 
 use crate::types::{AlignedMatrix, AlignedVec64};
+use faer::Par;
+use faer::diag::DiagMut;
+use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
+use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
+use faer::mat::{MatMut, MatRef};
+use std::cell::RefCell;
+
+thread_local! {
+    static FAER_EVD_SCRATCH: RefCell<(MemBuffer, usize, usize)> = RefCell::new((
+        MemBuffer::new(StackReq::EMPTY),
+        0,
+        1,
+    ));
+}
+
+#[inline]
+fn diagonalize_faer_self_adjoint(
+    a: &AlignedMatrix<f64>,
+    n: usize,
+    work: &mut AlignedMatrix<f64>,
+    eigenvalues: &mut [f64],
+    eigenvectors: &mut AlignedMatrix<f64>,
+) -> Result<(), ()> {
+    let par = if n >= 48 { Par::rayon(0) } else { Par::Seq };
+    let a_ref = MatRef::from_column_major_slice_with_stride(&a.data[..], n, n, a.cols).transpose();
+    // Pass column-major U buffer (`work`) as preferred by faer EVD for maximum SIMD throughput.
+    for col in 0..n {
+        let base = col * work.cols;
+        work.data[base..base + n].fill(0.0);
+    }
+    let u_col = MatMut::from_column_major_slice_with_stride_mut(&mut work.data[..], n, n, work.cols);
+    let s_mut = DiagMut::from_slice_mut(&mut eigenvalues[..n]);
+
+    let req = self_adjoint_evd_scratch::<f64>(n, ComputeEigenvectors::Yes, par, Default::default());
+    let res = FAER_EVD_SCRATCH.with(|cell| {
+        let mut entry = cell.borrow_mut();
+        if entry.1 < req.size_bytes() || entry.2 < req.align_bytes() {
+            entry.0 = MemBuffer::new(req);
+            entry.1 = req.size_bytes();
+            entry.2 = req.align_bytes();
+        }
+        let stack = MemStack::new(&mut entry.0);
+        self_adjoint_evd(a_ref, s_mut, Some(u_col), par, stack, Default::default()).map_err(|_| ())
+    });
+
+    if res.is_ok() {
+        // Transpose column-major U in `work` into row-major `eigenvectors` (columns = eigenvectors)
+        let w_cols = work.cols;
+        let e_cols = eigenvectors.cols;
+        for col in 0..n {
+            let src = &work.data[col * w_cols..col * w_cols + n];
+            for (row, &val) in src.iter().enumerate() {
+                eigenvectors.data[row * e_cols + col] = val;
+            }
+        }
+    }
+    res
+}
 
 /// Diagonalize a real symmetric matrix $A$ of dimension $N \times N$.
 ///
@@ -74,10 +132,14 @@ pub fn diagonalize_symmetric_submatrix_with_work(
         return 0;
     }
 
-    if n > 12 && diagonalize_tridiagonal_ql(a, n, work, &mut eigenvalues[..n], eigenvectors).is_ok()
-    {
-        sort_eigenpairs(n, &mut eigenvalues[..n], eigenvectors);
-        return 1;
+    if n > 12 {
+        if diagonalize_faer_self_adjoint(a, n, work, &mut eigenvalues[..n], eigenvectors).is_ok() {
+            return 1;
+        }
+        if diagonalize_tridiagonal_ql(a, n, work, &mut eigenvalues[..n], eigenvectors).is_ok() {
+            sort_eigenpairs(n, &mut eigenvalues[..n], eigenvectors);
+            return 1;
+        }
     }
 
     let sweeps = diagonalize_jacobi_submatrix(a, n, work, &mut eigenvalues[..n], eigenvectors);
@@ -86,8 +148,9 @@ pub fn diagonalize_symmetric_submatrix_with_work(
 }
 
 /// Householder tridiagonalization (`tred2`) followed by implicit-shift QL (`tql2`).
-/// Uses `eigenvectors` for accumulation and `work.row_mut(0)[..n]` for the subdiagonal vector `e`,
-/// guaranteeing zero heap allocations.
+/// Uses cache-contiguous row-major sweeps in `tred2` and stores $Q^T$ row-major in `work`
+/// during Q-accumulation and `tql2` Givens rotations so every inner loop is an auto-vectorized
+/// contiguous `row[0..n]` AVX2 FMA sweep, transposing $Q^T \to Q$ once at the end.
 fn diagonalize_tridiagonal_ql(
     a: &AlignedMatrix<f64>,
     n: usize,
@@ -95,71 +158,87 @@ fn diagonalize_tridiagonal_ql(
     d: &mut [f64],
     z: &mut AlignedMatrix<f64>,
 ) -> Result<(), ()> {
-    // Copy leading n x n block into z (row-major)
+    let cols = z.cols;
+    // Copy leading n x n block into z (row-major lower triangle + Householder vectors)
     for i in 0..n {
         let a_row = a.row(i);
         let z_row = z.row_mut(i);
         z_row[..n].copy_from_slice(&a_row[..n]);
     }
 
-    // Use first row of `work` as subdiagonal vector `e` (size >= n)
-    let e = &mut work.row_mut(0)[..n];
-    e.fill(0.0);
+    let mut e = vec![0.0f64; n];
+    let mut u_buf = vec![0.0f64; n];
     d.fill(0.0);
 
-    // 1. Householder reduction to symmetric tridiagonal form (`tred2`)
+    // 1. Householder reduction to symmetric tridiagonal form (`tred2`, contiguous row-major)
     for i in (1..n).rev() {
         let l = i - 1;
         let mut h = 0.0f64;
         let mut scale = 0.0f64;
 
         if l > 0 {
-            let z_i = z.row(i);
-            for &val in &z_i[..=l] {
-                scale += val.abs();
+            {
+                let z_i = z.row(i);
+                for &val in &z_i[..=l] {
+                    scale += val.abs();
+                }
             }
             if scale == 0.0 {
-                e[i] = z_i[l];
+                e[i] = z.get(i, l);
             } else {
                 let inv_scale = 1.0 / scale;
-                for k in 0..=l {
-                    let v = z.get(i, k) * inv_scale;
-                    z.set(i, k, v);
-                    h += v * v;
+                {
+                    let z_i = z.row_mut(i);
+                    for k in 0..=l {
+                        let v = z_i[k] * inv_scale;
+                        z_i[k] = v;
+                        u_buf[k] = v;
+                        h += v * v;
+                    }
                 }
-                let f = z.get(i, l);
+                let f = u_buf[l];
                 let g = if f >= 0.0 { -h.sqrt() } else { h.sqrt() };
                 e[i] = scale * g;
                 h -= f * g;
+                u_buf[l] = f - g;
                 z.set(i, l, f - g);
 
-                let mut f_acc = 0.0f64;
-                for (j, ej) in e.iter_mut().enumerate().take(l + 1) {
-                    // Store u / H in column i of z
-                    let z_ij = z.get(i, j);
-                    z.set(j, i, z_ij / h);
-
-                    let mut g_acc = 0.0f64;
+                // Symmetric lower-triangular matvec p = A * u / h in a single contiguous row-major pass
+                e[..=l].fill(0.0);
+                for j in 0..=l {
                     let z_j = z.row(j);
-                    let z_i = z.row(i);
-                    for k in 0..=j {
-                        g_acc += z_j[k] * z_i[k];
+                    let u_j = u_buf[j];
+                    let mut acc = 0.0f64;
+                    for k in 0..j {
+                        let a_jk = z_j[k];
+                        acc += a_jk * u_buf[k];
+                        e[k] += a_jk * u_j;
                     }
-                    for k in (j + 1)..=l {
-                        g_acc += z.get(k, j) * z.get(i, k);
-                    }
-                    *ej = g_acc / h;
-                    f_acc += *ej * z.get(i, j);
+                    acc += z_j[j] * u_j;
+                    e[j] += acc;
+                }
+
+                let inv_h = 1.0 / h;
+                let mut f_acc = 0.0f64;
+                for j in 0..=l {
+                    let ej = e[j] * inv_h;
+                    e[j] = ej;
+                    f_acc += ej * u_buf[j];
                 }
 
                 let hh = f_acc / (h + h);
                 for j in 0..=l {
-                    let f_j = z.get(i, j);
-                    let g_j = e[j] - hh * f_j;
-                    e[j] = g_j;
-                    for (k, &ek) in e.iter().enumerate().take(j + 1) {
-                        let cur = z.get(j, k);
-                        z.set(j, k, cur - (f_j * ek + g_j * z.get(i, k)));
+                    e[j] -= hh * u_buf[j];
+                }
+
+                // Store u / h in column i of z (only O(n) writes) and apply contiguous rank-2 update
+                for j in 0..=l {
+                    let f_j = u_buf[j];
+                    let g_j = e[j];
+                    let z_j = z.row_mut(j);
+                    z_j[i] = f_j * inv_h;
+                    for k in 0..=j {
+                        z_j[k] -= f_j * e[k] + g_j * u_buf[k];
                     }
                 }
             }
@@ -172,29 +251,43 @@ fn diagonalize_tridiagonal_ql(
     d[0] = 0.0;
     e[0] = 0.0;
 
-    // Accumulate transformation matrices Q in z
-    for (i, di) in d.iter_mut().enumerate().take(n) {
-        if *di != 0.0 {
+    // Accumulate transformation matrix Q^T row-major inside `work` (row j of `work` == col j of Q)
+    let w_cols = work.cols;
+    for i in 0..n {
+        if d[i] != 0.0 {
+            // Read u[0..i] from z row i, and u_div_h[0..i] from z col i
+            {
+                let z_i = z.row(i);
+                u_buf[..i].copy_from_slice(&z_i[..i]);
+            }
+            // Store u_div_h in e[0..i] temporarily (e[0..i] is shifted later? Wait: e[1..n] holds subdiag!)
+            // Keep e untouched; read u_div_h = u_buf / d[i] directly since z[k][i] == u_buf[k] / d[i]!
+            let inv_di = 1.0 / d[i];
             for j in 0..i {
+                let qt_j = &mut work.data[j * w_cols..j * w_cols + i];
                 let mut g = 0.0f64;
                 for k in 0..i {
-                    g += z.get(i, k) * z.get(k, j);
+                    g += u_buf[k] * qt_j[k];
                 }
+                let g_scaled = g * inv_di;
                 for k in 0..i {
-                    let cur = z.get(k, j);
-                    z.set(k, j, cur - g * z.get(k, i));
+                    qt_j[k] -= g_scaled * u_buf[k];
                 }
             }
         }
-        *di = z.get(i, i);
-        z.set(i, i, 1.0);
+        d[i] = z.get(i, i);
+        // Set row i of Q^T to e_i and clear column i of previous rows 0..i
+        {
+            let qt_i = &mut work.data[i * w_cols..i * w_cols + n];
+            qt_i.fill(0.0);
+            qt_i[i] = 1.0;
+        }
         for j in 0..i {
-            z.set(j, i, 0.0);
-            z.set(i, j, 0.0);
+            work.data[j * w_cols + i] = 0.0;
         }
     }
 
-    // 2. Implicitly shifted QL algorithm (`tql2`)
+    // 2. Implicitly shifted QL algorithm (`tql2`) operating on contiguous rows of Q^T in `work`
     for i in 1..n {
         e[i - 1] = e[i];
     }
@@ -243,7 +336,7 @@ fn diagonalize_tridiagonal_ql(
             }
             f += shift;
 
-            // QL plane rotations
+            // QL plane rotations on contiguous rows i and i+1 of Q^T in `work`
             let mut p = d[m];
             let mut c = 1.0f64;
             let mut c2 = 1.0f64;
@@ -265,12 +358,14 @@ fn diagonalize_tridiagonal_ql(
                 p = c * d[i] - s * g_rot;
                 d[i + 1] = h_rot + s * (c * g_rot + s * d[i]);
 
+                let (head, tail) = work.data.split_at_mut((i + 1) * w_cols);
+                let row_i = &mut head[i * w_cols..i * w_cols + n];
+                let row_ip1 = &mut tail[..n];
                 for k in 0..n {
-                    let z_row = z.row_mut(k);
-                    let h_z = z_row[i + 1];
-                    let z_ki = z_row[i];
-                    z_row[i + 1] = s * z_ki + c * h_z;
-                    z_row[i] = c * z_ki - s * h_z;
+                    let z_ki = row_i[k];
+                    let h_z = row_ip1[k];
+                    row_ip1[k] = s * z_ki + c * h_z;
+                    row_i[k] = c * z_ki - s * h_z;
                 }
             }
 
@@ -280,6 +375,14 @@ fn diagonalize_tridiagonal_ql(
         }
 
         d[l] += f;
+    }
+
+    // Transpose Q^T (in `work`) back into column-eigenvector layout `z` once (O(n^2))
+    for i in 0..n {
+        let qt_i = &work.data[i * w_cols..i * w_cols + n];
+        for (k, &val) in qt_i.iter().enumerate() {
+            z.data[k * cols + i] = val;
+        }
     }
 
     Ok(())

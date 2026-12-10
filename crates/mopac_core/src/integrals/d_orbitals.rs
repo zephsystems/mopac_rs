@@ -508,7 +508,31 @@ pub struct DOrbitalRotation3D {
 
 impl DOrbitalRotation3D {
     /// Construct rotation from displacement vector pointing from atom A to atom B.
+    #[inline]
     pub fn new(dx_ang: f64, dy_ang: f64, dz_ang: f64, r_ang: f64) -> Self {
+        #[cfg(feature = "versor")]
+        {
+            Self::new_versor(dx_ang, dy_ang, dz_ang, r_ang)
+        }
+        #[cfg(not(feature = "versor"))]
+        {
+            Self::new_classic(dx_ang, dy_ang, dz_ang, r_ang)
+        }
+    }
+
+    /// Trigonometry-free $\mathrm{Cl}(3,0)$ versor construction for $L=1$ and $L=2$ bases.
+    #[cfg(feature = "versor")]
+    #[inline]
+    pub fn new_versor(dx_ang: f64, dy_ang: f64, dz_ang: f64, r_ang: f64) -> Self {
+        let r_bohr = r_ang / A0_BOHR;
+        let (p, d) = versorc_math::rotor_basis::Cl3Rotor::mopac_pd_from_vec_with_r(
+            dx_ang, dy_ang, dz_ang, r_ang,
+        );
+        Self::from_p_and_d(r_bohr, p, d)
+    }
+
+    /// Classic OpenMOPAC `rotmat` construction.
+    pub fn new_classic(dx_ang: f64, dy_ang: f64, dz_ang: f64, r_ang: f64) -> Self {
         let r_bohr = r_ang / A0_BOHR;
         let small = 1.0e-7;
         let pt5sq3 = 3.0f64.sqrt() * 0.5;
@@ -579,6 +603,11 @@ impl DOrbitalRotation3D {
         d[3][4] = s2a * (cb * cb + 0.5 * sb * sb);
         d[4][4] = c2a * cb;
 
+        Self::from_p_and_d(r_bohr, p, d)
+    }
+
+    #[inline]
+    fn from_p_and_d(r_bohr: f64, p: [[f64; 3]; 3], d: [[f64; 5]; 5]) -> Self {
         // sp = p
         let sp = p;
 
@@ -1060,6 +1089,681 @@ pub fn compute_reppd2(
     }
 }
 
+#[cfg(feature = "versor")]
+#[derive(Clone, Copy)]
+struct RepStep {
+    numb: u16,
+    nold: i16,
+    i: u8,
+    k: u8,
+    ij: u8,
+    kl: u8,
+    li: u8,
+    lj: u8,
+    lk: u8,
+    ll: u8,
+    coulomb: bool,
+}
+
+#[cfg(feature = "versor")]
+struct RepSchedule {
+    steps: [RepStep; 512],
+    len: usize,
+}
+
+#[cfg(feature = "versor")]
+const fn build_rep_schedule() -> RepSchedule {
+    let empty = RepStep {
+        numb: 0,
+        nold: 0,
+        i: 0,
+        k: 0,
+        ij: 0,
+        kl: 0,
+        li: 0,
+        lj: 0,
+        lk: 0,
+        ll: 0,
+        coulomb: false,
+    };
+    let mut steps = [empty; 512];
+    let mut len = 0usize;
+
+    let mut i = 1usize;
+    while i <= 9 {
+        let li = LORB[i - 1] as u8;
+        let mut j = 1usize;
+        while j <= i {
+            let lj = LORB[j - 1] as u8;
+            let ij = INDEXD[i - 1][j - 1] as u8;
+            let coul = i == j;
+            let mut k = 1usize;
+            while k <= 9 {
+                let lk = LORB[k - 1] as u8;
+                let mut l = 1usize;
+                while l <= k {
+                    let ll = LORB[l - 1] as u8;
+                    let kl = INDEXD[k - 1][l - 1] as u8;
+                    let numb = IND2[(ij as usize) - 1][(kl as usize) - 1];
+                    if numb > 34 && numb <= 491 {
+                        let nold = ISYM[numb] as i16;
+                        if nold >= 35 || nold <= -35 || nold == 0 {
+                            steps[len] = RepStep {
+                                numb: numb as u16,
+                                nold,
+                                i: i as u8,
+                                k: k as u8,
+                                ij,
+                                kl,
+                                li,
+                                lj,
+                                lk,
+                                ll,
+                                coulomb: coul && (k == l),
+                            };
+                            len += 1;
+                        }
+                    }
+                    l += 1;
+                }
+                k += 1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    RepSchedule { steps, len }
+}
+
+#[cfg(feature = "versor")]
+static REP_SCHEDULE: RepSchedule = build_rep_schedule();
+
+#[cfg(feature = "versor")]
+#[inline(always)]
+fn charg_inline(r: f64, l1: usize, l2: usize, m: usize, da: f64, db: f64, add: f64) -> f64 {
+    charg(r, l1, l2, m, da, db, add)
+}
+
+#[cfg(feature = "versor")]
+#[inline(always)]
+fn rijkl_inline(
+    po_a: &[f64; 10],
+    ddp_a: &[f64; 7],
+    po_b: &[f64; 10],
+    ddp_b: &[f64; 7],
+    ij_pair: usize,
+    kl_pair: usize,
+    li: usize,
+    lj: usize,
+    lk: usize,
+    ll: usize,
+    ic: usize,
+    r_bohr: f64,
+) -> f64 {
+    let l1min = (li as isize - lj as isize).unsigned_abs().min(2);
+    let l1max = (li + lj).min(2);
+    let lij = INDX[li][lj];
+
+    let l2min = (lk as isize - ll as isize).unsigned_abs().min(2);
+    let l2max = (lk + ll).min(2);
+    let lkl = INDX[lk][ll];
+
+    let mut sum = 0.0f64;
+    for l1 in l1min..=l1max {
+        let (dij, pij) = if l1 == 0 {
+            let p = match lij {
+                1 => {
+                    if ic == 1 {
+                        po_a[9]
+                    } else {
+                        po_a[1]
+                    }
+                }
+                3 => po_a[7],
+                6 => po_a[8],
+                _ => po_a[1],
+            };
+            (0.0, p)
+        } else {
+            (ddp_a[lij], po_a[lij])
+        };
+
+        for l2 in l2min..=l2max {
+            let (dkl, pkl) = if l2 == 0 {
+                let p = match lkl {
+                    1 => {
+                        if ic == 2 {
+                            po_b[9]
+                        } else {
+                            po_b[1]
+                        }
+                    }
+                    3 => po_b[7],
+                    6 => po_b[8],
+                    _ => po_b[1],
+                };
+                (0.0, p)
+            } else {
+                (ddp_b[lkl], po_b[lkl])
+            };
+
+            let add = (pij + pkl) * (pij + pkl);
+            let lmin = l1.min(l2);
+            let mut s1 = 0.0f64;
+
+            for m in -(lmin as isize)..=(lmin as isize) {
+                let m_idx = (m + 2) as usize;
+                let ccc = CH[ij_pair - 1][l1][m_idx] * CH[kl_pair - 1][l2][m_idx];
+                if ccc.abs() < 1e-15 {
+                    continue;
+                }
+                let mm = m.unsigned_abs();
+                s1 += charg_inline(r_bohr, l1, l2, mm, dij, dkl, add) * ccc;
+            }
+            sum += s1;
+        }
+    }
+    sum
+}
+
+#[cfg(feature = "versor")]
+#[derive(Clone, Copy)]
+struct ChargKey {
+    l1: u8,
+    l2: u8,
+    mm: u8,
+    lij: u8,
+    lkl: u8,
+}
+
+#[cfg(feature = "versor")]
+#[derive(Clone, Copy)]
+struct ChargTerm {
+    charg_idx: u8,
+    coeff: f64,
+}
+
+#[cfg(feature = "versor")]
+struct ChargPlan {
+    unique_chargs: [ChargKey; 128],
+    unique_len: usize,
+    terms: [ChargTerm; 1024],
+    step_term_start: [u16; 512],
+    step_term_len: [u8; 512],
+}
+
+#[cfg(feature = "versor")]
+const fn build_charg_plan() -> ChargPlan {
+    let empty_key = ChargKey {
+        l1: 0,
+        l2: 0,
+        mm: 0,
+        lij: 0,
+        lkl: 0,
+    };
+    let empty_term = ChargTerm {
+        charg_idx: 0,
+        coeff: 0.0,
+    };
+    let mut unique_chargs = [empty_key; 128];
+    let mut unique_len = 0usize;
+    let mut terms = [empty_term; 1024];
+    let mut step_term_start = [0u16; 512];
+    let mut step_term_len = [0u8; 512];
+    let mut term_cursor = 0usize;
+
+    let mut s = 0usize;
+    while s < REP_SCHEDULE.len {
+        let step = REP_SCHEDULE.steps[s];
+        step_term_start[s] = term_cursor as u16;
+        if step.nold == 0 {
+            let li = step.li as usize;
+            let lj = step.lj as usize;
+            let lk = step.lk as usize;
+            let ll = step.ll as usize;
+            let ij_pair = step.ij as usize;
+            let kl_pair = step.kl as usize;
+
+            let d_l1 = li.abs_diff(lj);
+            let l1min = if d_l1 < 2 { d_l1 } else { 2 };
+            let s_l1 = li + lj;
+            let l1max = if s_l1 < 2 { s_l1 } else { 2 };
+            let lij = INDX[li][lj] as u8;
+
+            let d_l2 = lk.abs_diff(ll);
+            let l2min = if d_l2 < 2 { d_l2 } else { 2 };
+            let s_l2 = lk + ll;
+            let l2max = if s_l2 < 2 { s_l2 } else { 2 };
+            let lkl = INDX[lk][ll] as u8;
+
+            let mut l1 = l1min;
+            while l1 <= l1max {
+                let mut l2 = l2min;
+                while l2 <= l2max {
+                    let lmin = if l1 < l2 { l1 } else { l2 };
+                    let mut m = -(lmin as isize);
+                    while m <= lmin as isize {
+                        let m_idx = (m + 2) as usize;
+                        let ccc = CH[ij_pair - 1][l1][m_idx] * CH[kl_pair - 1][l2][m_idx];
+                        let abs_ccc = if ccc < 0.0 { -ccc } else { ccc };
+                        if abs_ccc >= 1e-15 {
+                            let mm = (if m < 0 { -m } else { m }) as u8;
+                            // Find or insert (l1, l2, mm, lij, lkl)
+                            let mut idx = 0usize;
+                            while idx < unique_len {
+                                let k = unique_chargs[idx];
+                                if k.l1 == l1 as u8
+                                    && k.l2 == l2 as u8
+                                    && k.mm == mm
+                                    && k.lij == lij
+                                    && k.lkl == lkl
+                                {
+                                    break;
+                                }
+                                idx += 1;
+                            }
+                            if idx == unique_len {
+                                unique_chargs[unique_len] = ChargKey {
+                                    l1: l1 as u8,
+                                    l2: l2 as u8,
+                                    mm,
+                                    lij,
+                                    lkl,
+                                };
+                                unique_len += 1;
+                            }
+                            terms[term_cursor] = ChargTerm {
+                                charg_idx: idx as u8,
+                                coeff: ccc,
+                            };
+                            term_cursor += 1;
+                        }
+                        m += 1;
+                    }
+                    l2 += 1;
+                }
+                l1 += 1;
+            }
+        }
+        step_term_len[s] = (term_cursor - (step_term_start[s] as usize)) as u8;
+        s += 1;
+    }
+
+    ChargPlan {
+        unique_chargs,
+        unique_len,
+        terms,
+        step_term_start,
+        step_term_len,
+    }
+}
+
+#[cfg(feature = "versor")]
+static CHARG_PLAN: ChargPlan = build_charg_plan();
+
+#[cfg(feature = "versor")]
+#[inline(always)]
+fn eval_unique_chargs_single(
+    r_bohr: f64,
+    po_a: &[f64; 10],
+    ddp_a: &[f64; 7],
+    po_b: &[f64; 10],
+    ddp_b: &[f64; 7],
+    out: &mut [f64; 128],
+) {
+    for idx in 0..CHARG_PLAN.unique_len {
+        let key = CHARG_PLAN.unique_chargs[idx];
+        let lij = key.lij as usize;
+        let lkl = key.lkl as usize;
+        let (dij, pij) = if key.l1 == 0 {
+            let p = match lij {
+                1 => po_a[1],
+                3 => po_a[7],
+                6 => po_a[8],
+                _ => po_a[1],
+            };
+            (0.0, p)
+        } else {
+            (ddp_a[lij], po_a[lij])
+        };
+        let (dkl, pkl) = if key.l2 == 0 {
+            let p = match lkl {
+                1 => po_b[1],
+                3 => po_b[7],
+                6 => po_b[8],
+                _ => po_b[1],
+            };
+            (0.0, p)
+        } else {
+            (ddp_b[lkl], po_b[lkl])
+        };
+        let add = (pij + pkl) * (pij + pkl);
+        out[idx] = charg_inline(
+            r_bohr,
+            key.l1 as usize,
+            key.l2 as usize,
+            key.mm as usize,
+            dij,
+            dkl,
+            add,
+        );
+    }
+}
+
+#[cfg(feature = "versor")]
+#[inline(always)]
+fn eval_unique_chargs_batch4(
+    r_bohrs: [f64; 4],
+    po_a: &[f64; 10],
+    ddp_a: &[f64; 7],
+    po_b: &[f64; 10],
+    ddp_b: &[f64; 7],
+    out: &mut [[f64; 4]; 128],
+) {
+    for idx in 0..CHARG_PLAN.unique_len {
+        let key = CHARG_PLAN.unique_chargs[idx];
+        let lij = key.lij as usize;
+        let lkl = key.lkl as usize;
+        let (dij, pij) = if key.l1 == 0 {
+            let p = match lij {
+                1 => po_a[1],
+                3 => po_a[7],
+                6 => po_a[8],
+                _ => po_a[1],
+            };
+            (0.0, p)
+        } else {
+            (ddp_a[lij], po_a[lij])
+        };
+        let (dkl, pkl) = if key.l2 == 0 {
+            let p = match lkl {
+                1 => po_b[1],
+                3 => po_b[7],
+                6 => po_b[8],
+                _ => po_b[1],
+            };
+            (0.0, p)
+        } else {
+            (ddp_b[lkl], po_b[lkl])
+        };
+        let add = (pij + pkl) * (pij + pkl);
+        let l1 = key.l1 as usize;
+        let l2 = key.l2 as usize;
+        let mm = key.mm as usize;
+        let mut vals = [0.0f64; 4];
+        for lane in 0..4 {
+            vals[lane] = charg_inline(r_bohrs[lane], l1, l2, mm, dij, dkl, add);
+        }
+        out[idx] = vals;
+    }
+}
+
+/// Optimized Fase B (`compute_reppd2_versor`):
+/// - Precomputes ONLY the unique `charg` multipole terms once per pair via `CHARG_PLAN`
+///   instead of recomputing identical `1/sqrt(...)` terms ~450 times.
+/// - Hoists the `exp()` feathering factor once outside the loop.
+/// - Uses compile-time `REP_SCHEDULE` (457 active entries instead of scanning 2,025 tuples).
+#[cfg(feature = "versor")]
+pub fn compute_reppd2_versor(
+    norb_a: usize,
+    norb_b: usize,
+    r_bohr: f64,
+    ri: &[f64; 22],
+    po_a: &[f64; 10],
+    ddp_a: &[f64; 7],
+    po_b: &[f64; 10],
+    ddp_b: &[f64; 7],
+    tore_a: f64,
+    tore_b: f64,
+    rep: &mut [f64; 492],
+    core: &mut [[f64; 2]; 10],
+    feather: bool,
+) {
+    let ev = EV_HARTREE;
+    for (m, &pos) in IPOS.iter().enumerate() {
+        rep[m + 1] = ri[pos - 1];
+    }
+
+    let has_d_a = norb_a >= 9;
+    let has_d_b = norb_b >= 9;
+    if !has_d_a && !has_d_b {
+        return;
+    }
+
+    let mut charg_vals = [0.0f64; 128];
+    eval_unique_chargs_single(r_bohr, po_a, ddp_a, po_b, ddp_b, &mut charg_vals);
+
+    // Hoist feathering constants once per pair (instead of ~150 exp() calls inside the loop)
+    let (const_val, point) = if feather {
+        let r_angstrom = r_bohr * A0_BOHR;
+        let cv = if r_angstrom < 7.0 {
+            let dr = r_angstrom - 7.0;
+            1.0 - (-dr * dr * 0.22).exp()
+        } else {
+            0.0
+        };
+        let pt = crate::constants::codata2018::EV_ANGSTROM_FACTOR / r_angstrom;
+        (cv, pt)
+    } else {
+        (1.0, 0.0)
+    };
+    let one_minus_c_pt = (1.0 - const_val) * point;
+
+    let na = norb_a as u8;
+    let nb = norb_b as u8;
+
+    for (s_idx, step) in REP_SCHEDULE.steps[..REP_SCHEDULE.len].iter().enumerate() {
+        if step.i > na || step.k > nb {
+            continue;
+        }
+        let numb = step.numb as usize;
+        let nold = step.nold;
+        if nold >= 35 {
+            rep[numb] = rep[nold as usize];
+        } else if nold <= -35 {
+            rep[numb] = -rep[(-nold) as usize];
+        } else {
+            let t_start = CHARG_PLAN.step_term_start[s_idx] as usize;
+            let t_len = CHARG_PLAN.step_term_len[s_idx] as usize;
+            let mut sum = 0.0f64;
+            for term in &CHARG_PLAN.terms[t_start..t_start + t_len] {
+                sum += charg_vals[term.charg_idx as usize] * term.coeff;
+            }
+            let mut val = sum * ev;
+            if feather {
+                if step.coulomb {
+                    val = val * const_val + one_minus_c_pt;
+                } else {
+                    val *= const_val;
+                }
+            }
+            rep[numb] = val;
+        }
+    }
+
+    for c in 4..10 {
+        core[c][0] = 0.0;
+        core[c][1] = 0.0;
+    }
+
+    if has_d_b {
+        let ij = INDEXD[0][0];
+        core[4][1] =
+            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[4][0], 0, 0, 2, 0, 1, r_bohr)
+                * ev
+                * tore_a;
+        core[5][1] =
+            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[4][1], 0, 0, 2, 1, 1, r_bohr)
+                * ev
+                * tore_a;
+        core[6][1] =
+            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[4][4], 0, 0, 2, 2, 1, r_bohr)
+                * ev
+                * tore_a;
+        core[7][1] =
+            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[5][2], 0, 0, 2, 1, 1, r_bohr)
+                * ev
+                * tore_a;
+        core[8][1] =
+            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[5][5], 0, 0, 2, 2, 1, r_bohr)
+                * ev
+                * tore_a;
+        core[9][1] =
+            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[7][7], 0, 0, 2, 2, 1, r_bohr)
+                * ev
+                * tore_a;
+    }
+
+    if has_d_a {
+        let ij = INDEXD[0][0];
+        core[4][0] =
+            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[4][0], ij, 2, 0, 0, 0, 2, r_bohr)
+                * ev
+                * tore_b;
+        core[5][0] =
+            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[4][1], ij, 2, 1, 0, 0, 2, r_bohr)
+                * ev
+                * tore_b;
+        core[6][0] =
+            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[4][4], ij, 2, 2, 0, 0, 2, r_bohr)
+                * ev
+                * tore_b;
+        core[7][0] =
+            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[5][2], ij, 2, 1, 0, 0, 2, r_bohr)
+                * ev
+                * tore_b;
+        core[8][0] =
+            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[5][5], ij, 2, 2, 0, 0, 2, r_bohr)
+                * ev
+                * tore_b;
+        core[9][0] =
+            -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[7][7], ij, 2, 2, 0, 0, 2, r_bohr)
+                * ev
+                * tore_b;
+    }
+}
+
+/// 4-pair SoA SIMD-friendly Fase B evaluator (`r_bohrs: [f64; 4]`) for identical-species
+/// or batched diatomic pairs, allowing LLVM to auto-vectorize `sqrt` and `/` across 4 pairs.
+#[cfg(feature = "versor")]
+pub fn compute_reppd2_batch4_versor(
+    norb_a: usize,
+    norb_b: usize,
+    r_bohrs: [f64; 4],
+    ris: &[[f64; 22]; 4],
+    po_a: &[f64; 10],
+    ddp_a: &[f64; 7],
+    po_b: &[f64; 10],
+    ddp_b: &[f64; 7],
+    tore_a: f64,
+    tore_b: f64,
+    reps: &mut [[f64; 492]; 4],
+    cores: &mut [[[f64; 2]; 10]; 4],
+    feather: bool,
+) {
+    let ev = EV_HARTREE;
+    for lane in 0..4 {
+        for (m, &pos) in IPOS.iter().enumerate() {
+            reps[lane][m + 1] = ris[lane][pos - 1];
+        }
+    }
+    let has_d_a = norb_a >= 9;
+    let has_d_b = norb_b >= 9;
+    if !has_d_a && !has_d_b {
+        return;
+    }
+
+    let mut charg_vals4 = [[0.0f64; 4]; 128];
+    eval_unique_chargs_batch4(r_bohrs, po_a, ddp_a, po_b, ddp_b, &mut charg_vals4);
+
+    let mut const_vals = [1.0f64; 4];
+    let mut one_minus_c_pts = [0.0f64; 4];
+    if feather {
+        for lane in 0..4 {
+            let r_angstrom = r_bohrs[lane] * A0_BOHR;
+            let cv = if r_angstrom < 7.0 {
+                let dr = r_angstrom - 7.0;
+                1.0 - (-dr * dr * 0.22).exp()
+            } else {
+                0.0
+            };
+            let pt = crate::constants::codata2018::EV_ANGSTROM_FACTOR / r_angstrom;
+            const_vals[lane] = cv;
+            one_minus_c_pts[lane] = (1.0 - cv) * pt;
+        }
+    }
+
+    let na = norb_a as u8;
+    let nb = norb_b as u8;
+
+    for (s_idx, step) in REP_SCHEDULE.steps[..REP_SCHEDULE.len].iter().enumerate() {
+        if step.i > na || step.k > nb {
+            continue;
+        }
+        let numb = step.numb as usize;
+        let nold = step.nold;
+        if nold >= 35 {
+            let src = nold as usize;
+            for lane in 0..4 {
+                reps[lane][numb] = reps[lane][src];
+            }
+        } else if nold <= -35 {
+            let src = (-nold) as usize;
+            for lane in 0..4 {
+                reps[lane][numb] = -reps[lane][src];
+            }
+        } else {
+            let t_start = CHARG_PLAN.step_term_start[s_idx] as usize;
+            let t_len = CHARG_PLAN.step_term_len[s_idx] as usize;
+            let mut sums = [0.0f64; 4];
+            for term in &CHARG_PLAN.terms[t_start..t_start + t_len] {
+                let cv = charg_vals4[term.charg_idx as usize];
+                let c = term.coeff;
+                for lane in 0..4 {
+                    sums[lane] += cv[lane] * c;
+                }
+            }
+            for lane in 0..4 {
+                let mut val = sums[lane] * ev;
+                if feather {
+                    if step.coulomb {
+                        val = val * const_vals[lane] + one_minus_c_pts[lane];
+                    } else {
+                        val *= const_vals[lane];
+                    }
+                }
+                reps[lane][numb] = val;
+            }
+        }
+    }
+
+    for lane in 0..4 {
+        for c in 4..10 {
+            cores[lane][c][0] = 0.0;
+            cores[lane][c][1] = 0.0;
+        }
+        let r_bohr = r_bohrs[lane];
+        if has_d_b {
+            let ij = INDEXD[0][0];
+            cores[lane][4][1] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[4][0], 0, 0, 2, 0, 1, r_bohr) * ev * tore_a;
+            cores[lane][5][1] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[4][1], 0, 0, 2, 1, 1, r_bohr) * ev * tore_a;
+            cores[lane][6][1] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[4][4], 0, 0, 2, 2, 1, r_bohr) * ev * tore_a;
+            cores[lane][7][1] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[5][2], 0, 0, 2, 1, 1, r_bohr) * ev * tore_a;
+            cores[lane][8][1] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[5][5], 0, 0, 2, 2, 1, r_bohr) * ev * tore_a;
+            cores[lane][9][1] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, ij, INDEXD[7][7], 0, 0, 2, 2, 1, r_bohr) * ev * tore_a;
+        }
+        if has_d_a {
+            let ij = INDEXD[0][0];
+            cores[lane][4][0] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[4][0], ij, 2, 0, 0, 0, 2, r_bohr) * ev * tore_b;
+            cores[lane][5][0] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[4][1], ij, 2, 1, 0, 0, 2, r_bohr) * ev * tore_b;
+            cores[lane][6][0] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[4][4], ij, 2, 2, 0, 0, 2, r_bohr) * ev * tore_b;
+            cores[lane][7][0] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[5][2], ij, 2, 1, 0, 0, 2, r_bohr) * ev * tore_b;
+            cores[lane][8][0] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[5][5], ij, 2, 2, 0, 0, 2, r_bohr) * ev * tore_b;
+            cores[lane][9][0] = -rijkl_inline(po_a, ddp_a, po_b, ddp_b, INDEXD[7][7], ij, 2, 2, 0, 0, 2, r_bohr) * ev * tore_b;
+        }
+    }
+}
+
 /// First transformation step of two-center two-electron integrals.
 /// Direct port of OpenMOPAC `tx` (`mndod.F90` lines 1870-1989).
 pub fn tx(
@@ -1268,6 +1972,383 @@ pub fn rotatd_step2(
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(feature = "versor")]
+#[derive(Clone, Copy)]
+struct TxSparseEntry {
+    nd: u16,
+    mm: u8,
+    k1: u8,
+    l1: u8,
+}
+
+#[cfg(feature = "versor")]
+struct TxSparseTable {
+    entries: [TxSparseEntry; 2025],
+    row_offsets: [u16; 46],
+    /// Number of active entries in row `ij` for `norb_b = 1 (idx 0), 4 (idx 1), 9 (idx 2)`.
+    row_counts: [[u16; 3]; 45],
+}
+
+#[cfg(feature = "versor")]
+const fn build_tx_sparse_table() -> TxSparseTable {
+    let empty = TxSparseEntry {
+        nd: 0,
+        mm: 0,
+        k1: 0,
+        l1: 0,
+    };
+    let mut entries = [empty; 2025];
+    let mut row_offsets = [0u16; 46];
+    let mut row_counts = [[0u16; 3]; 45];
+    let mut cursor = 0usize;
+
+    let mut ij = 0usize;
+    while ij < 45 {
+        row_offsets[ij] = cursor as u16;
+        let mut c1 = 0u16;
+        let mut c4 = 0u16;
+        let mut k1 = 1usize;
+        while k1 <= 9 {
+            let mut l1 = 1usize;
+            while l1 <= k1 {
+                let kl = INDEXD[k1 - 1][l1 - 1];
+                let nd = IND2[ij][kl - 1];
+                if nd != 0 {
+                    let ll = INDX[k1 - 1][l1 - 1];
+                    let mm = MET[ll - 1] as u8;
+                    entries[cursor] = TxSparseEntry {
+                        nd: nd as u16,
+                        mm,
+                        k1: k1 as u8,
+                        l1: l1 as u8,
+                    };
+                    cursor += 1;
+                    if k1 <= 1 {
+                        c1 += 1;
+                    }
+                    if k1 <= 4 {
+                        c4 += 1;
+                    }
+                }
+                l1 += 1;
+            }
+            k1 += 1;
+        }
+        row_counts[ij][0] = c1;
+        row_counts[ij][1] = c4;
+        row_counts[ij][2] = (cursor as u16) - row_offsets[ij];
+        ij += 1;
+    }
+    row_offsets[45] = cursor as u16;
+    TxSparseTable {
+        entries,
+        row_offsets,
+        row_counts,
+    }
+}
+
+#[cfg(feature = "versor")]
+static TX_SPARSE_TABLE: TxSparseTable = build_tx_sparse_table();
+
+#[cfg(feature = "versor")]
+#[inline(always)]
+fn accum_row_k<const K: usize>(
+    dst: &mut [f64],
+    v: &[[f64; 45]; 45],
+    ijs: &[usize; K],
+    coeffs: &[f64; K],
+    limkl: usize,
+) {
+    let mut base = 0usize;
+    while base + 8 <= limkl {
+        let mut acc = [0.0f64; 8];
+        for s in 0..K {
+            let c = coeffs[s];
+            let src = &v[ijs[s]][base..base + 8];
+            for lane in 0..8 {
+                acc[lane] += c * src[lane];
+            }
+        }
+        dst[base..base + 8].copy_from_slice(&acc);
+        base += 8;
+    }
+    while base < limkl {
+        let mut acc = 0.0f64;
+        for s in 0..K {
+            acc += coeffs[s] * v[ijs[s]][base];
+        }
+        dst[base] = acc;
+        base += 1;
+    }
+}
+
+/// High-throughput, branchless-inner-loop Fase C contraction (`tx` + `rotatd_step2`).
+///
+/// Eliminates `logv[45][45]`, eliminates runtime `IND2` zero-skipping via compile-time
+/// sparse table `TX_SPARSE_TABLE`, and computes each output row of `ww` in a single
+/// register-blocked pass (`accum_row_k`) without zeroing `ww` or reloading it 521 times.
+#[cfg(feature = "versor")]
+pub fn tx_rotatd_versor(
+    norb_a: usize,
+    norb_b: usize,
+    rep: &[f64; 492],
+    rot: &DOrbitalRotation3D,
+    ww: &mut [f64; 2025],
+) {
+    let limkl = INDX[norb_b - 1][norb_b - 1];
+
+    let nb_bucket = if norb_b <= 1 {
+        0
+    } else if norb_b <= 4 {
+        1
+    } else {
+        2
+    };
+
+    let mut v = [[0.0f64; 45]; 45];
+
+    // Step 1: Rotate atom B using compile-time non-zero IND2 entries (zero logv, zero nd==0 branch).
+    for i1 in 1..=norb_a {
+        for j1 in 1..=i1 {
+            let ij = INDEXD[i1 - 1][j1 - 1] - 1;
+            let start = TX_SPARSE_TABLE.row_offsets[ij] as usize;
+            let count = TX_SPARSE_TABLE.row_counts[ij][nb_bucket] as usize;
+            let v_row = &mut v[ij][..limkl];
+
+            for entry in &TX_SPARSE_TABLE.entries[start..start + count] {
+                let wrepp = rep[entry.nd as usize];
+                let k1 = entry.k1 as usize;
+                let l1 = entry.l1 as usize;
+                match entry.mm {
+                    1 => {
+                        v_row[0] = wrepp;
+                    }
+                    2 => {
+                        let k = k1 - 2;
+                        v_row[1] += rot.sp[k][0] * wrepp;
+                        v_row[3] += rot.sp[k][1] * wrepp;
+                        v_row[6] += rot.sp[k][2] * wrepp;
+                    }
+                    3 => {
+                        let k = k1 - 2;
+                        let l = l1 - 2;
+                        v_row[2] += rot.pp[0][k][l] * wrepp;
+                        v_row[5] += rot.pp[1][k][l] * wrepp;
+                        v_row[9] += rot.pp[2][k][l] * wrepp;
+                        v_row[4] += rot.pp[3][k][l] * wrepp;
+                        v_row[7] += rot.pp[4][k][l] * wrepp;
+                        v_row[8] += rot.pp[5][k][l] * wrepp;
+                    }
+                    4 => {
+                        let k = k1 - 5;
+                        v_row[10] += rot.sd[k][0] * wrepp;
+                        v_row[15] += rot.sd[k][1] * wrepp;
+                        v_row[21] += rot.sd[k][2] * wrepp;
+                        v_row[28] += rot.sd[k][3] * wrepp;
+                        v_row[36] += rot.sd[k][4] * wrepp;
+                    }
+                    5 => {
+                        let k = k1 - 5;
+                        let l = l1 - 2;
+                        v_row[11] += rot.dp[0][k][l] * wrepp;
+                        v_row[12] += rot.dp[1][k][l] * wrepp;
+                        v_row[13] += rot.dp[2][k][l] * wrepp;
+                        v_row[16] += rot.dp[3][k][l] * wrepp;
+                        v_row[17] += rot.dp[4][k][l] * wrepp;
+                        v_row[18] += rot.dp[5][k][l] * wrepp;
+                        v_row[22] += rot.dp[6][k][l] * wrepp;
+                        v_row[23] += rot.dp[7][k][l] * wrepp;
+                        v_row[24] += rot.dp[8][k][l] * wrepp;
+                        v_row[29] += rot.dp[9][k][l] * wrepp;
+                        v_row[30] += rot.dp[10][k][l] * wrepp;
+                        v_row[31] += rot.dp[11][k][l] * wrepp;
+                        v_row[37] += rot.dp[12][k][l] * wrepp;
+                        v_row[38] += rot.dp[13][k][l] * wrepp;
+                        v_row[39] += rot.dp[14][k][l] * wrepp;
+                    }
+                    6 => {
+                        let k = k1 - 5;
+                        let l = l1 - 5;
+                        v_row[14] += rot.d_d[0][k][l] * wrepp;
+                        v_row[20] += rot.d_d[1][k][l] * wrepp;
+                        v_row[27] += rot.d_d[2][k][l] * wrepp;
+                        v_row[35] += rot.d_d[3][k][l] * wrepp;
+                        v_row[44] += rot.d_d[4][k][l] * wrepp;
+                        v_row[19] += rot.d_d[5][k][l] * wrepp;
+                        v_row[25] += rot.d_d[6][k][l] * wrepp;
+                        v_row[26] += rot.d_d[7][k][l] * wrepp;
+                        v_row[32] += rot.d_d[8][k][l] * wrepp;
+                        v_row[33] += rot.d_d[9][k][l] * wrepp;
+                        v_row[34] += rot.d_d[10][k][l] * wrepp;
+                        v_row[40] += rot.d_d[11][k][l] * wrepp;
+                        v_row[41] += rot.d_d[12][k][l] * wrepp;
+                        v_row[42] += rot.d_d[13][k][l] * wrepp;
+                        v_row[43] += rot.d_d[14][k][l] * wrepp;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Step 2: Register-blocked output-row accumulation (writes each ww[out_row] exactly once).
+    // mm = 1: (s, s) -> out_row = 0
+    ww[..limkl].copy_from_slice(&v[0][..limkl]);
+    if norb_a < 4 {
+        return;
+    }
+
+    // mm = 2: (p_i, s) -> 3 output rows (1, 3, 6) from 3 sources ij = INDEXD[i1-1][0]-1 = (1, 2, 3)
+    const P_S_IJS: [usize; 3] = [1, 2, 3];
+    for i in 0..3 {
+        let out_row = INDX[i + 1][0] - 1;
+        let coeffs = [rot.sp[0][i], rot.sp[1][i], rot.sp[2][i]];
+        accum_row_k(&mut ww[out_row * limkl..(out_row + 1) * limkl], &v, &P_S_IJS, &coeffs, limkl);
+    }
+
+    // mm = 3: (p_i, p_j) -> 6 output rows from 6 sources
+    const P_P_IJS: [usize; 6] = [
+        INDEXD[1][1] - 1,
+        INDEXD[2][1] - 1,
+        INDEXD[2][2] - 1,
+        INDEXD[3][1] - 1,
+        INDEXD[3][2] - 1,
+        INDEXD[3][3] - 1,
+    ];
+    for i in 1..=3 {
+        let out_diag = INDX[i][i] - 1;
+        let pp_idx = i - 1;
+        let coeffs = [
+            rot.pp[pp_idx][0][0],
+            rot.pp[pp_idx][1][0],
+            rot.pp[pp_idx][1][1],
+            rot.pp[pp_idx][2][0],
+            rot.pp[pp_idx][2][1],
+            rot.pp[pp_idx][2][2],
+        ];
+        accum_row_k(
+            &mut ww[out_diag * limkl..(out_diag + 1) * limkl],
+            &v,
+            &P_P_IJS,
+            &coeffs,
+            limkl,
+        );
+        for j in 1..i {
+            let out_off = INDX[i][j] - 1;
+            let pp_off = i + j;
+            let coeffs_off = [
+                rot.pp[pp_off][0][0],
+                rot.pp[pp_off][1][0],
+                rot.pp[pp_off][1][1],
+                rot.pp[pp_off][2][0],
+                rot.pp[pp_off][2][1],
+                rot.pp[pp_off][2][2],
+            ];
+            accum_row_k(
+                &mut ww[out_off * limkl..(out_off + 1) * limkl],
+                &v,
+                &P_P_IJS,
+                &coeffs_off,
+                limkl,
+            );
+        }
+    }
+
+    if norb_a < 9 {
+        return;
+    }
+
+    // mm = 4: (d_i, s) -> 5 output rows from 5 sources
+    const D_S_IJS: [usize; 5] = [
+        INDEXD[4][0] - 1,
+        INDEXD[5][0] - 1,
+        INDEXD[6][0] - 1,
+        INDEXD[7][0] - 1,
+        INDEXD[8][0] - 1,
+    ];
+    for i in 0..5 {
+        let out_row = INDX[i + 4][0] - 1;
+        let coeffs = [
+            rot.sd[0][i],
+            rot.sd[1][i],
+            rot.sd[2][i],
+            rot.sd[3][i],
+            rot.sd[4][i],
+        ];
+        accum_row_k(&mut ww[out_row * limkl..(out_row + 1) * limkl], &v, &D_S_IJS, &coeffs, limkl);
+    }
+
+    // mm = 5: (d_i, p_j) -> 15 output rows from 15 sources
+    const D_P_IJS: [usize; 15] = [
+        INDEXD[4][1] - 1, INDEXD[4][2] - 1, INDEXD[4][3] - 1,
+        INDEXD[5][1] - 1, INDEXD[5][2] - 1, INDEXD[5][3] - 1,
+        INDEXD[6][1] - 1, INDEXD[6][2] - 1, INDEXD[6][3] - 1,
+        INDEXD[7][1] - 1, INDEXD[7][2] - 1, INDEXD[7][3] - 1,
+        INDEXD[8][1] - 1, INDEXD[8][2] - 1, INDEXD[8][3] - 1,
+    ];
+    for i in 1..=5 {
+        for j in 1..=3 {
+            let out_row = INDX[i + 3][j] - 1;
+            let ij1 = 3 * (i - 1) + j - 1;
+            let dp_m = &rot.dp[ij1];
+            let coeffs = [
+                dp_m[0][0], dp_m[0][1], dp_m[0][2],
+                dp_m[1][0], dp_m[1][1], dp_m[1][2],
+                dp_m[2][0], dp_m[2][1], dp_m[2][2],
+                dp_m[3][0], dp_m[3][1], dp_m[3][2],
+                dp_m[4][0], dp_m[4][1], dp_m[4][2],
+            ];
+            accum_row_k(&mut ww[out_row * limkl..(out_row + 1) * limkl], &v, &D_P_IJS, &coeffs, limkl);
+        }
+    }
+
+    // mm = 6: (d_i, d_j) -> 15 output rows from 15 sources
+    const D_D_IJS: [usize; 15] = [
+        INDEXD[4][4] - 1,
+        INDEXD[5][4] - 1, INDEXD[5][5] - 1,
+        INDEXD[6][4] - 1, INDEXD[6][5] - 1, INDEXD[6][6] - 1,
+        INDEXD[7][4] - 1, INDEXD[7][5] - 1, INDEXD[7][6] - 1, INDEXD[7][7] - 1,
+        INDEXD[8][4] - 1, INDEXD[8][5] - 1, INDEXD[8][6] - 1, INDEXD[8][7] - 1, INDEXD[8][8] - 1,
+    ];
+    for i in 1..=5 {
+        let out_diag = INDX[i + 3][i + 3] - 1;
+        let dd_m = &rot.d_d[i - 1];
+        let coeffs = [
+            dd_m[0][0],
+            dd_m[1][0], dd_m[1][1],
+            dd_m[2][0], dd_m[2][1], dd_m[2][2],
+            dd_m[3][0], dd_m[3][1], dd_m[3][2], dd_m[3][3],
+            dd_m[4][0], dd_m[4][1], dd_m[4][2], dd_m[4][3], dd_m[4][4],
+        ];
+        accum_row_k(
+            &mut ww[out_diag * limkl..(out_diag + 1) * limkl],
+            &v,
+            &D_D_IJS,
+            &coeffs,
+            limkl,
+        );
+        for j in 1..i {
+            let ij1 = INDDD[i - 1][j - 1] - 1;
+            let out_off = INDX[i + 3][j + 3] - 1;
+            let dd_off = &rot.d_d[ij1];
+            let coeffs_off = [
+                dd_off[0][0],
+                dd_off[1][0], dd_off[1][1],
+                dd_off[2][0], dd_off[2][1], dd_off[2][2],
+                dd_off[3][0], dd_off[3][1], dd_off[3][2], dd_off[3][3],
+                dd_off[4][0], dd_off[4][1], dd_off[4][2], dd_off[4][3], dd_off[4][4],
+            ];
+            accum_row_k(
+                &mut ww[out_off * limkl..(out_off + 1) * limkl],
+                &v,
+                &D_D_IJS,
+                &coeffs_off,
+                limkl,
+            );
         }
     }
 }
@@ -2400,5 +3481,98 @@ mod tests {
             cored, cored_copy,
             "cored must be unmodified when has_valence_d is false"
         );
+    }
+
+    #[cfg(feature = "versor")]
+    #[test]
+    fn test_versor_tx_rotatd_ww_2025_parity() {
+        use crate::integrals::multipoles::DerivedMultipoleParams;
+        use crate::parameters::ParameterModel;
+        use crate::parameters::pm6::Pm6Model;
+
+        let model = Pm6Model;
+        let p_s = model.get_element(16).unwrap();
+        let d_s = model.get_d_element_params(16).unwrap();
+        let dm_s = DerivedMultipoleParams::from_element(&p_s);
+
+        let dr = [1.234_f64, -0.876, 1.543];
+        let r = (dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2]).sqrt();
+        let r_bohr = r / A0_BOHR;
+        let (ri, _) = crate::integrals::multipoles::compute_22_multipoles(&dm_s, &dm_s, r);
+
+        let mut rep = [0.0f64; 492];
+        let mut cored = [[0.0f64; 2]; 10];
+        compute_reppd2(
+            9,
+            9,
+            r_bohr,
+            &ri,
+            &d_s.po,
+            &d_s.ddp,
+            &d_s.po,
+            &d_s.ddp,
+            p_s.core_charge,
+            p_s.core_charge,
+            &mut rep,
+            &mut cored,
+            true,
+        );
+
+        let mut rep_v = [0.0f64; 492];
+        let mut cored_v = [[0.0f64; 2]; 10];
+        compute_reppd2_versor(
+            9,
+            9,
+            r_bohr,
+            &ri,
+            &d_s.po,
+            &d_s.ddp,
+            &d_s.po,
+            &d_s.ddp,
+            p_s.core_charge,
+            p_s.core_charge,
+            &mut rep_v,
+            &mut cored_v,
+            true,
+        );
+        for idx in 1..492 {
+            assert!(
+                (rep[idx] - rep_v[idx]).abs() <= 1e-13,
+                "rep[{idx}] diverged: {} vs {}",
+                rep[idx],
+                rep_v[idx]
+            );
+        }
+        for c in 4..10 {
+            assert!((cored[c][0] - cored_v[c][0]).abs() <= 1e-13);
+            assert!((cored[c][1] - cored_v[c][1]).abs() <= 1e-13);
+        }
+
+        let rot_classic = DOrbitalRotation3D::new_classic(dr[0], dr[1], dr[2], r);
+        let rot_versor = DOrbitalRotation3D::new_versor(dr[0], dr[1], dr[2], r);
+
+        for &(na, nb) in &[(9usize, 9usize), (9, 4), (4, 9), (9, 1), (1, 9)] {
+            let mut logv = [[false; 45]; 45];
+            let mut v = [[0.0f64; 45]; 45];
+            let mut ww_classic = [0.0f64; 2025];
+            tx(na, nb, &rep, &mut logv, &mut v, &rot_classic);
+            rotatd_step2(na, nb, &v, &logv, &rot_classic, &mut ww_classic);
+
+            let mut ww_versor = [0.0f64; 2025];
+            tx_rotatd_versor(na, nb, &rep, &rot_versor, &mut ww_versor);
+
+            let lim = INDX[na - 1][nb - 1] * INDX[nb - 1][nb - 1];
+            let count = ((na * (na + 1)) / 2) * ((nb * (nb + 1)) / 2);
+            let _ = lim;
+            for idx in 0..count {
+                let diff = (ww_classic[idx] - ww_versor[idx]).abs();
+                assert!(
+                    diff <= 1e-12,
+                    "ww[{idx}] diverged for ({na},{nb}): classic={} versor={} (diff={diff:e})",
+                    ww_classic[idx],
+                    ww_versor[idx]
+                );
+            }
+        }
     }
 }

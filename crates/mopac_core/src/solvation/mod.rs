@@ -11,10 +11,12 @@
 
 pub mod cavity;
 pub mod cosmo;
+pub mod gbsa;
 pub mod radii;
 pub mod tessellation;
 
 pub use cavity::{CavitySegment, CosmoCavity};
 pub use cosmo::{A0_EV, CosmoParams, CosmoState};
+pub use gbsa::{ALPB_ALPHA_DEFAULT, COULOMB_EV_ANGSTROM, GbsaParams, GbsaState};
 pub use radii::{BONDI_VDW_RADII, cosmo_atomic_radius};
 pub use tessellation::{SpherePoint, generate_sphere_tessellation};

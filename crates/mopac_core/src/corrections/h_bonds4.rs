@@ -11,6 +11,7 @@
 #![allow(clippy::excessive_precision, clippy::needless_range_loop)]
 
 use crate::types::MolecularBatch;
+use rayon::prelude::*;
 use std::f64::consts::PI;
 
 /// Authentic covalent radii table for elements Z=1..118 from OpenMOPAC `radii_C` in `H_bonds4.F90`.
@@ -332,6 +333,324 @@ pub fn compute_h4_energy(batch: &MolecularBatch, params: &H4Parameters) -> f64 {
     e_h4_sum
 }
 
+/// Evaluate a single H4 hydrogen-bond triple `(i, j, h)` using a precomputed local neighbor list
+/// (`nbrs[u]` contains all atoms within 3.8 Å of `u`), matching `compute_h4_energy` exactly.
+fn eval_h4_triple_with_nbrs(
+    batch: &MolecularBatch,
+    params: &H4Parameters,
+    i: usize,
+    j: usize,
+    h: usize,
+    nbrs: &[Vec<usize>],
+) -> f64 {
+    let rda = batch.distance(i, j);
+    if rda > 5.5 {
+        return 0.0;
+    }
+    let rih = batch.distance(i, h);
+    let rjh = batch.distance(j, h);
+    if rih < 1e-12 || rjh < 1e-12 {
+        return 0.0;
+    }
+
+    let dx_ih = batch.x[i] - batch.x[h];
+    let dy_ih = batch.y[i] - batch.y[h];
+    let dz_ih = batch.z[i] - batch.z[h];
+    let dx_jh = batch.x[j] - batch.x[h];
+    let dy_jh = batch.y[j] - batch.y[h];
+    let dz_jh = batch.z[j] - batch.z[h];
+
+    let dot = dx_ih * dx_jh + dy_ih * dy_jh + dz_ih * dz_jh;
+    let cos_ang = (dot / (rih * rjh)).clamp(-1.0, 1.0);
+    let angle = PI - cos_ang.acos();
+    if angle >= PI / 2.0 {
+        return 0.0;
+    }
+
+    let z = &batch.atomic_numbers;
+    let (d_i, a_i, rdh, rah) = if rih < rjh {
+        (i, j, rih, rjh)
+    } else {
+        (j, i, rjh, rih)
+    };
+    let zd = z[d_i];
+    let za = z[a_i];
+    let e_para = match (zd, za) {
+        (8, 8) => params.para_oh_o,
+        (8, 7) => params.para_oh_n,
+        (7, 8) => params.para_nh_o,
+        (7, 7) => params.para_nh_n,
+        _ => 0.0,
+    };
+
+    let e_radial = h4_radial(rda);
+    let e_angular = h4_angular(angle);
+    let e_bond_switch = if rdh > 1.15 {
+        let rdhs = rdh - 1.15;
+        let ravgs = 0.5 * rdh + 0.5 * rah - 1.15;
+        if ravgs > 1e-12 {
+            let x = rdhs / ravgs;
+            let x2 = x * x;
+            let x4 = x2 * x2;
+            let s = x4 * (-20.0 * x2 * x + 70.0 * x2 - 84.0 * x + 35.0);
+            1.0 - s
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+
+    // Water scaling
+    let mut e_scale_w = 1.0;
+    if zd == 8 && za == 8 {
+        let mut hydrogens = 0.0;
+        let mut others = 0.0;
+        for &k in &nbrs[d_i] {
+            let r_dk = batch.distance(d_i, k);
+            let v = cvalence_contribution(r_dk, zd, z[k]);
+            if z[k] == 1 {
+                hydrogens += v;
+            } else {
+                others += v;
+            }
+        }
+        if hydrogens >= 1.0 {
+            let slope = params.multiplier_wh_o - 1.0;
+            let fv = if hydrogens > 1.0 && hydrogens <= 2.0 {
+                hydrogens - 1.0
+            } else if hydrogens > 2.0 && hydrogens < 3.0 {
+                3.0 - hydrogens
+            } else {
+                0.0
+            };
+            let fv2 = (1.0 - others).max(0.0);
+            e_scale_w = 1.0 + slope * fv * fv2;
+        }
+    }
+
+    // Charged donor (NR4+)
+    let mut e_scale_chd = 1.0;
+    if zd == 7 {
+        let slope = params.multiplier_nh4 - 1.0;
+        let mut v_sum = 0.0;
+        for &k in &nbrs[d_i] {
+            v_sum += cvalence_contribution(batch.distance(d_i, k), zd, z[k]);
+        }
+        let v = if v_sum > 3.0 { v_sum - 3.0 } else { 0.0 };
+        e_scale_chd = 1.0 + slope * v;
+    }
+
+    // Charged acceptor (COO-)
+    let mut e_scale_cha = 1.0;
+    if za == 8 {
+        let slope = params.multiplier_coo - 1.0;
+        let o1 = a_i;
+        let mut cdist = 1e10;
+        let mut cv_o1 = 0.0;
+        let mut cc: Option<usize> = None;
+        for &k in &nbrs[o1] {
+            let r = batch.distance(o1, k);
+            let v = cvalence_contribution(r, 8, z[k]);
+            cv_o1 += v;
+            if v > 0.0 && z[k] == 6 && r < cdist {
+                cdist = r;
+                cc = Some(k);
+            }
+        }
+        if let Some(c_idx) = cc {
+            let mut odist = 1e10;
+            let mut cv_cc = 0.0;
+            let mut o2: Option<usize> = None;
+            for &k in &nbrs[c_idx] {
+                let r = batch.distance(c_idx, k);
+                let v = cvalence_contribution(r, 6, z[k]);
+                cv_cc += v;
+                if v > 0.0 && k != o1 && z[k] == 8 && r < odist {
+                    odist = r;
+                    o2 = Some(k);
+                }
+            }
+            if let Some(o2_idx) = o2 {
+                let mut cv_o2 = 0.0;
+                for &k in &nbrs[o2_idx] {
+                    cv_o2 += cvalence_contribution(batch.distance(o2_idx, k), 8, z[k]);
+                }
+                let f_o1 = (1.0 - (1.0 - cv_o1).abs()).max(0.0);
+                let f_o2 = (1.0 - (1.0 - cv_o2).abs()).max(0.0);
+                let f_cc = (1.0 - (3.0 - cv_cc).abs()).max(0.0);
+                e_scale_cha = 1.0 + slope * f_o1 * f_o2 * f_cc;
+            }
+        }
+    }
+
+    e_para * e_radial * e_angular * e_bond_switch * e_scale_w * e_scale_chd * e_scale_cha
+}
+
+/// Compute Rezac-Hobza H4 hydrogen bond correction energy (kcal/mol) and Cartesian gradients
+/// (kcal/(mol * Angstrom)) using per-triple local stencils + central differences
+/// ($\delta = 10^{-5}\text{ \AA}$) so every valence-switching term (`e_scale_w`, `e_scale_chd`,
+/// `e_scale_cha`) is differentiated consistently in sub-millisecond time for conservative BOMD.
+pub fn compute_h4_energy_and_gradients(
+    batch: &MolecularBatch,
+    params: &H4Parameters,
+) -> (f64, Vec<[f64; 3]>) {
+    let natoms = batch.natoms;
+    let z = &batch.atomic_numbers;
+    let mut grads = vec![[0.0; 3]; natoms];
+
+    // 1. Collect candidate O/N pairs within 5.55 A and hydrogens
+    let mut on_pairs = Vec::new();
+    let mut h_atoms = Vec::new();
+    for i in 0..natoms {
+        if z[i] == 1 {
+            h_atoms.push(i);
+        } else if z[i] == 7 || z[i] == 8 {
+            for j in (i + 1)..natoms {
+                if (z[j] == 7 || z[j] == 8) && batch.distance(i, j) <= 5.55 {
+                    on_pairs.push((i, j));
+                }
+            }
+        }
+    }
+
+    if on_pairs.is_empty() || h_atoms.is_empty() {
+        return (0.0, grads);
+    }
+
+    // 2. Collect only active (i, j, h) triples (angle < pi/2 + margin)
+    let mut active_triples = Vec::new();
+    for &(i, j) in &on_pairs {
+        for &h in &h_atoms {
+            let rih = batch.distance(i, h);
+            let rjh = batch.distance(j, h);
+            if rih < 1e-12 || rjh < 1e-12 {
+                continue;
+            }
+            let dot = (batch.x[i] - batch.x[h]) * (batch.x[j] - batch.x[h])
+                + (batch.y[i] - batch.y[h]) * (batch.y[j] - batch.y[h])
+                + (batch.z[i] - batch.z[h]) * (batch.z[j] - batch.z[h]);
+            let cos_ang = (dot / (rih * rjh)).clamp(-1.0, 1.0);
+            let angle = PI - cos_ang.acos();
+            if angle < PI / 2.0 + 0.02 {
+                active_triples.push((i, j, h));
+            }
+        }
+    }
+
+    if active_triples.is_empty() {
+        return (0.0, grads);
+    }
+
+    // 3. Build local valence neighbor lists (<= 3.8 A covers max 1.6 * (r_A + r_B) for O/N/C/S/H)
+    let mut nbrs = vec![Vec::new(); natoms];
+    for i in 0..natoms {
+        for j in (i + 1)..natoms {
+            if batch.distance(i, j) <= 3.8 {
+                nbrs[i].push(j);
+                nbrs[j].push(i);
+            }
+        }
+    }
+
+    // 4. Evaluate energy and per-triple stencil gradients in parallel
+    let delta = 1.0e-5;
+    let inv_2delta = 0.5 / delta;
+
+    type TripleGradResult = (f64, Vec<(usize, [f64; 3])>);
+    let triple_results: Vec<TripleGradResult> = active_triples
+        .par_iter()
+        .map_init(
+            || batch.clone(),
+            |perturbed, &(i, j, h)| {
+                let e_t = eval_h4_triple_with_nbrs(perturbed, params, i, j, h, &nbrs);
+
+                // Collect the small stencil of atoms that can influence this triple
+                let mut stencil = Vec::with_capacity(16);
+                let mut push_unique = |idx: usize| {
+                    if !stencil.contains(&idx) {
+                        stencil.push(idx);
+                    }
+                };
+                push_unique(i);
+                push_unique(j);
+                push_unique(h);
+                for &k in &nbrs[i] {
+                    push_unique(k);
+                    if z[i] == 8 && z[k] == 6 {
+                        for &m in &nbrs[k] {
+                            push_unique(m);
+                            if z[m] == 8 {
+                                for &q in &nbrs[m] {
+                                    push_unique(q);
+                                }
+                            }
+                        }
+                    }
+                }
+                for &k in &nbrs[j] {
+                    push_unique(k);
+                    if z[j] == 8 && z[k] == 6 {
+                        for &m in &nbrs[k] {
+                            push_unique(m);
+                            if z[m] == 8 {
+                                for &q in &nbrs[m] {
+                                    push_unique(q);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut local_g = Vec::with_capacity(stencil.len());
+                for &a in &stencil {
+                    let ox = perturbed.x[a];
+                    let oy = perturbed.y[a];
+                    let oz = perturbed.z[a];
+
+                    perturbed.x[a] = ox + delta;
+                    let epx = eval_h4_triple_with_nbrs(perturbed, params, i, j, h, &nbrs);
+                    perturbed.x[a] = ox - delta;
+                    let emx = eval_h4_triple_with_nbrs(perturbed, params, i, j, h, &nbrs);
+                    perturbed.x[a] = ox;
+
+                    perturbed.y[a] = oy + delta;
+                    let epy = eval_h4_triple_with_nbrs(perturbed, params, i, j, h, &nbrs);
+                    perturbed.y[a] = oy - delta;
+                    let emy = eval_h4_triple_with_nbrs(perturbed, params, i, j, h, &nbrs);
+                    perturbed.y[a] = oy;
+
+                    perturbed.z[a] = oz + delta;
+                    let epz = eval_h4_triple_with_nbrs(perturbed, params, i, j, h, &nbrs);
+                    perturbed.z[a] = oz - delta;
+                    let emz = eval_h4_triple_with_nbrs(perturbed, params, i, j, h, &nbrs);
+                    perturbed.z[a] = oz;
+
+                    let gx = (epx - emx) * inv_2delta;
+                    let gy = (epy - emy) * inv_2delta;
+                    let gz = (epz - emz) * inv_2delta;
+                    if gx != 0.0 || gy != 0.0 || gz != 0.0 {
+                        local_g.push((a, [gx, gy, gz]));
+                    }
+                }
+                (e_t, local_g)
+            },
+        )
+        .collect();
+
+    let mut total_e = 0.0;
+    for (e_t, local_g) in triple_results {
+        total_e += e_t;
+        for (a, g) in local_g {
+            grads[a][0] += g[0];
+            grads[a][1] += g[1];
+            grads[a][2] += g[2];
+        }
+    }
+
+    (total_e, grads)
+}
+
 /// Hydrogen-Hydrogen short-range repulsion potential and exact analytical derivative.
 ///
 /// Matches `poly(r, l_grad, dpoly)` from OpenMOPAC v23.2.5 `H_bonds4.F90`.
@@ -519,5 +838,42 @@ mod tests {
             "HH repulsion mismatch: got {}, expected 24.343855",
             e_hh
         );
+    }
+
+    #[test]
+    fn test_h4_gradients_consistency_and_translational_invariance() {
+        let coords = vec![
+            [0.000, 0.000, 0.000],
+            [0.757, 0.586, 0.000],
+            [-0.757, 0.586, 0.000],
+            [2.900, 0.000, 0.000],
+            [3.500, 0.586, 0.000],
+            [2.200, 0.400, 0.000],
+        ];
+        let z = vec![8, 1, 1, 8, 1, 1];
+        let batch = MolecularBatch::new(z, &coords);
+        let params = H4Parameters::default();
+        let (e_h4, grads) = compute_h4_energy_and_gradients(&batch, &params);
+        assert!((e_h4 - (-1.333486)).abs() < 1e-4);
+
+        // Translational invariance: sum of gradients over all atoms must be ~0
+        let mut sum = [0.0; 3];
+        for g in &grads {
+            sum[0] += g[0];
+            sum[1] += g[1];
+            sum[2] += g[2];
+        }
+        assert!(
+            sum[0].abs() < 1e-7 && sum[1].abs() < 1e-7 && sum[2].abs() < 1e-7,
+            "H4 gradients broke translational invariance: {:?}",
+            sum
+        );
+        // Non-trivial gradient on H-bonding atoms
+        let max_g = grads
+            .iter()
+            .flat_map(|g| g.iter().copied())
+            .map(f64::abs)
+            .fold(0.0, f64::max);
+        assert!(max_g > 0.1, "Expected non-zero H4 gradient, got {max_g}");
     }
 }

@@ -12,6 +12,15 @@ readme = "../../README.md"
 
 [dependencies]
 rayon = "1.10"
+rand_chacha = "0.3"
+rand_core = "0.6"
+faer = { version = "0.24", default-features = false, features = ["std", "rayon", "linalg"] }
+versorc-math = { path = "../../../versorc/00_versorc-math", optional = true }
+
+[features]
+default = []
+versor = ["dep:versorc-math"]
+ml-guess = []
 
 [dev-dependencies]
 criterion = { version = "0.8.2", default-features = false }
@@ -19,3 +28,8 @@ criterion = { version = "0.8.2", default-features = false }
 [[bench]]
 name = "quantum_benchmarks"
 harness = false
+
+[[bench]]
+name = "versor_crossover"
+harness = false
+required-features = ["versor"]

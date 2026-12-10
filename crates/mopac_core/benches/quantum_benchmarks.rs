@@ -170,11 +170,47 @@ fn bench_cosmo_gradients(c: &mut Criterion) {
     });
 }
 
+fn bench_cosmo_cavity_aspirin(c: &mut Criterion) {
+    use mopac_core::solvation::cavity::CosmoCavity;
+    let z = vec![6, 6, 6, 6, 6, 6, 6, 8, 8, 8, 6, 8, 6, 1, 1, 1, 1, 1, 1, 1, 1];
+    let coords = vec![
+        [1.196, 0.231, -0.015],
+        [0.273, 1.275, 0.032],
+        [-1.093, 1.009, 0.056],
+        [-1.547, -0.305, 0.030],
+        [-0.635, -1.357, -0.016],
+        [0.731, -1.087, -0.038],
+        [2.660, 0.562, -0.036],
+        [3.479, -0.340, -0.072],
+        [3.012, 1.860, -0.012],
+        [0.692, 2.592, 0.058],
+        [0.269, 3.428, -0.935],
+        [-0.464, 3.025, -1.812],
+        [0.785, 4.832, -0.780],
+        [-1.800, 1.832, 0.095],
+        [-2.613, -0.514, 0.048],
+        [-0.985, -2.385, -0.035],
+        [1.456, -1.894, -0.073],
+        [3.968, 1.976, -0.029],
+        [0.468, 5.439, -1.629],
+        [1.874, 4.847, -0.720],
+        [0.371, 5.265, 0.132],
+    ];
+    let batch = MolecularBatch::new(z, &coords);
+    c.bench_function("cosmo/cavity_aspirin", |b| {
+        b.iter(|| {
+            let cav = CosmoCavity::construct(black_box(&batch), 1.3);
+            black_box((cav.total_area_angstrom2, cav.segments.len()))
+        })
+    });
+}
+
 criterion_group!(
     benches,
     bench_rhf_scf,
     bench_boron_bh3,
     bench_uhf_radicals,
-    bench_cosmo_gradients
+    bench_cosmo_gradients,
+    bench_cosmo_cavity_aspirin
 );
 criterion_main!(benches);

@@ -22,6 +22,9 @@
 //! pre-allocated 64-byte cache-line aligned matrix ring buffers.
 
 use crate::types::AlignedMatrix;
+use faer::linalg::matmul::matmul;
+use faer::mat::{MatMut, MatRef};
+use faer::{Accum, Par};
 
 /// Maximum number of past Fock/Error matrices retained in the DIIS subspace.
 pub const MAX_DIIS_CAPACITY: usize = 8;
@@ -206,16 +209,23 @@ impl DiisWorkspace {
     ) -> DiisStepResult {
         let norbs = self.norbs;
 
-        // 1. Compute M = F * P into tmp_mult.
-        // Contiguous row-slice traversal for auto-vectorization.
-        for i in 0..norbs {
-            let f_row = fock.row(i);
-            let m_row = tmp_mult.row_mut(i);
-            m_row.fill(0.0);
-            for (k, &f_ik) in f_row.iter().enumerate().take(norbs) {
-                let p_row = density.row(k);
-                for j in 0..norbs {
-                    m_row[j] += f_ik * p_row[j];
+        // 1. Compute M = F * P into tmp_mult (faer SIMD/Rayon GEMM for norbs >= 24).
+        if norbs >= 24 {
+            let par = if norbs >= 96 { Par::rayon(0) } else { Par::Seq };
+            let f_ref = MatRef::from_row_major_slice(&fock.data[..], norbs, norbs);
+            let p_ref = MatRef::from_row_major_slice(&density.data[..], norbs, norbs);
+            let m_mut = MatMut::from_row_major_slice_mut(&mut tmp_mult.data[..], norbs, norbs);
+            matmul(m_mut, Accum::Replace, f_ref, p_ref, 1.0, par);
+        } else {
+            for i in 0..norbs {
+                let f_row = fock.row(i);
+                let m_row = tmp_mult.row_mut(i);
+                m_row.fill(0.0);
+                for (k, &f_ik) in f_row.iter().enumerate().take(norbs) {
+                    let p_row = density.row(k);
+                    for j in 0..norbs {
+                        m_row[j] += f_ik * p_row[j];
+                    }
                 }
             }
         }
@@ -372,7 +382,7 @@ pub fn solve_pulay_system(
         }
     }
 
-    if b_max < 1e-16 {
+    if b_max < 1e-26 {
         return false;
     }
     let scale = 1.0 / b_max;

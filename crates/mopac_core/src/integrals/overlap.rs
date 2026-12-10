@@ -178,13 +178,27 @@ pub fn fill_aux_a(alpha: f64, k_max: usize, a: &mut [f64]) {
 pub fn fill_aux_b(beta: f64, k_max: usize, b: &mut [f64]) {
     debug_assert!(b.len() > k_max);
     let abs_beta = beta.abs();
-    if abs_beta <= 1e-6 {
+    if abs_beta <= 3.5 {
+        // Same-sign convergent Taylor series (zero catastrophic cancellation for small |beta|,
+        // such as PM6 C(2s)-N(2p) where |beta| ~ 0.06 would lose ~10 digits in upward recurrence).
+        let b2 = beta * beta;
         for (i, val) in b.iter_mut().enumerate().take(k_max + 1) {
-            *val = if (i + 1) % 2 == 0 {
-                0.0
+            let (mut m, mut coeff) = if i % 2 == 0 {
+                (0usize, 1.0f64)
             } else {
-                2.0 / (i as f64 + 1.0)
+                (1usize, -beta)
             };
+            let mut sum = 0.0f64;
+            loop {
+                let term = coeff * (2.0 / (m + i + 1) as f64);
+                sum += term;
+                if term.abs() <= 1e-17 * sum.abs() || m >= 48 {
+                    break;
+                }
+                coeff *= b2 / (((m + 1) * (m + 2)) as f64);
+                m += 2;
+            }
+            *val = sum;
         }
         return;
     }
