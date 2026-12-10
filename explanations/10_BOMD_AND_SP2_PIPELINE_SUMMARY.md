@@ -92,7 +92,7 @@ Progresión completa verificada sobre 2,000 pasos ($\Delta t = 0.5\text{ fs}$, `
 ### 3.1 Oxitocina 1 ps (PM6-D3H4 + COSMO + `NvtCsvr` + `render_ready/`)
 
 ```bash
-cd /home/cyclop/Projects/n/oxytocin_bomd_mvp/runner
+cd <oxytocin_bomd_mvp>/runner
 
 # 1. Ejecutar trayectoria completa de 1.0 ps (2,000 pasos x 0.5 fs, 501 frames) y generar render_ready/
 RAYON_NUM_THREADS=8 RUSTFLAGS="-C target-cpu=native" \
@@ -109,7 +109,7 @@ RAYON_NUM_THREADS=8 RUSTFLAGS="-C target-cpu=native" \
 ### 3.2 Escalado `S1`–`S5` y Compuertas SP2 (`versorc-math`)
 
 ```bash
-cd /home/cyclop/Projects/n/versorc/00_versorc-math
+cd <versorc-math>
 
 # Verificación unitaria, clippy y formato
 cargo fmt --all -- --check
@@ -126,7 +126,7 @@ RUSTFLAGS="-C target-cpu=native" cargo bench --bench sp2_scaling
 ### 3.3 Regresión del Dispatcher Híbrido en `mopac-rs` (`S4_Ala90` y `S5_Ala180`)
 
 ```bash
-cd /home/cyclop/Projects/n/05_mopacrs
+cd <mopac_rs>
 
 # Suite unitaria completa con --features versor
 cargo test -p mopac_core --features versor --lib

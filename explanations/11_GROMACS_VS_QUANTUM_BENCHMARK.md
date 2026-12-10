@@ -36,7 +36,7 @@ Sistema idéntico de `136` átomos (`C43H67N12O12S2+`, carga `+1`), `2,000` paso
 
 Archivos fuente reproducibles:
 - Clásico: `benchmarks/gromacs_vs_quantum/oxytocin/{topol.top, nvt_frames.pdb, rmsd_bb.xvg, d_ss.xvg}`
-- Cuántico: `/home/cyclop/Projects/n/oxytocin_bomd_mvp/results/render_ready/{system_init.pdb, trajectory.dcd, trajectory.extxyz, scene.mvs}`
+- Cuántico: `<oxytocin_bomd_mvp>/results/render_ready/{system_init.pdb, trajectory.dcd, trajectory.extxyz, scene.mvs}`
 
 ---
 
@@ -87,13 +87,11 @@ La medición real sobre Crambina reveló dos efectos físicos/algorítmicos genu
 ## 4. Reproducción
 
 ```bash
-# Evento 2 (Transferencia protónica Asp-His en mopac-rs)
+# Evento 2 (Transferencia protónica Asp-His en mopac-rs, desde la raíz del repo)
 RAYON_NUM_THREADS=8 RUSTFLAGS="-C target-cpu=native" \
-  cargo run --manifest-path /home/cyclop/Projects/n/05_mopacrs/Cargo.toml \
-  --release -p mopac_core --features versor --example quantum_vs_gromacs_bench -- proton
+  cargo run --release -p mopac_core --features versor --example quantum_vs_gromacs_bench -- proton
 
 # Evento 3 (Crambina 1CRN en vacío y COSMO agua)
 RAYON_NUM_THREADS=8 RUSTFLAGS="-C target-cpu=native" \
-  cargo run --manifest-path /home/cyclop/Projects/n/05_mopacrs/Cargo.toml \
-  --release -p mopac_core --features versor --example quantum_vs_gromacs_bench -- crambin-cosmo
+  cargo run --release -p mopac_core --features versor --example quantum_vs_gromacs_bench -- crambin-cosmo
 ```

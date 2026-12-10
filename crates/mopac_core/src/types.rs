@@ -23,6 +23,11 @@ unsafe impl<T: Copy + Default + Sync> Sync for AlignedVec64<T> {}
 impl<T: Copy + Default> AlignedVec64<T> {
     /// Create a zero-initialized aligned buffer of length `len`.
     pub fn zeroed(len: usize) -> Self {
+        let elem_size = std::mem::size_of::<T>();
+        assert!(
+            elem_size > 0,
+            "AlignedVec64 does not support zero-sized types"
+        );
         if len == 0 {
             return Self {
                 ptr: std::ptr::NonNull::dangling().as_ptr(),
@@ -30,14 +35,14 @@ impl<T: Copy + Default> AlignedVec64<T> {
                 capacity: 0,
             };
         }
-        let layout = Layout::from_size_align(len * std::mem::size_of::<T>(), CACHE_LINE_ALIGNMENT)
+        let byte_size = len
+            .checked_mul(elem_size)
+            .expect("AlignedVec64 byte size overflow");
+        let layout = Layout::from_size_align(byte_size, CACHE_LINE_ALIGNMENT)
             .expect("Invalid layout for AlignedVec64");
         let ptr = unsafe { alloc_zeroed(layout) as *mut T };
         if ptr.is_null() {
-            panic!(
-                "Memory allocation of size {} failed",
-                len * std::mem::size_of::<T>()
-            );
+            panic!("Memory allocation of size {} failed", byte_size);
         }
         Self {
             ptr,
@@ -105,11 +110,12 @@ impl<T: Copy + Default> DerefMut for AlignedVec64<T> {
 impl<T: Copy + Default> Drop for AlignedVec64<T> {
     fn drop(&mut self) {
         if self.capacity > 0 && !self.ptr.is_null() {
-            let layout = Layout::from_size_align(
-                self.capacity * std::mem::size_of::<T>(),
-                CACHE_LINE_ALIGNMENT,
-            )
-            .expect("Invalid layout in drop");
+            let byte_size = self
+                .capacity
+                .checked_mul(std::mem::size_of::<T>())
+                .expect("AlignedVec64 byte size overflow in drop");
+            let layout = Layout::from_size_align(byte_size, CACHE_LINE_ALIGNMENT)
+                .expect("Invalid layout in drop");
             unsafe {
                 dealloc(self.ptr as *mut u8, layout);
             }

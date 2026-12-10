@@ -22,6 +22,7 @@ use mopac_core::types::AlignedMatrix;
 use mopac_core::types::{MolecularBatch, ScfWorkspace};
 use std::fs::File;
 use std::io::Write;
+use std::path::PathBuf;
 use std::time::Instant;
 #[cfg(feature = "versor")]
 use versorc_math::sp2::{BcsrSp2Workspace, Sp2Config, sp2_purify_bcsr};
@@ -112,8 +113,16 @@ fn init_pdiag_density(batch: &MolecularBatch, model: &Pm6Model, ws: &mut ScfWork
     }
 }
 
+fn bench_subdir(sub: &str) -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../benchmarks/gromacs_vs_quantum")
+        .join(sub)
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn run_event2_proton_transfer() {
-    let dir = "/home/cyclop/Projects/n/05_mopacrs/benchmarks/gromacs_vs_quantum/proton_transfer";
+    let dir = bench_subdir("proton_transfer");
     let (z, coords) = load_xyz(&format!("{dir}/asp_his_em.xyz"));
     let model = Pm6Model;
     let mut batch = MolecularBatch::new_for_model(z.clone(), &coords, &model);
@@ -309,7 +318,7 @@ fn load_crambin_backbone_indices(pdb_path: &str) -> Vec<usize> {
 }
 
 fn run_event3_crambin(solv_mode: &str) {
-    let dir = "/home/cyclop/Projects/n/05_mopacrs/benchmarks/gromacs_vs_quantum/crambin";
+    let dir = bench_subdir("crambin");
     let (z, coords) = load_xyz(&format!("{dir}/1crn_em.xyz"));
     let bb_idxs = load_crambin_backbone_indices(&format!("{dir}/1crn_em.pdb"));
     let model = Pm6Model;

@@ -271,6 +271,7 @@ impl GpuCoreRepulsionCalculator {
             device.queue_submit(self.ctx.compute_queue, &[submit_info], fence)?;
             device.wait_for_fences(&[fence], true, u64::MAX)?;
             device.destroy_fence(fence, None);
+            device.free_command_buffers(self.ctx.command_pool, &[cmd]);
         }
 
         // Download result matrix
