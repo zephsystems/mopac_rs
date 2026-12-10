@@ -31,6 +31,7 @@ __pycache__/
 
 # Large benchmark datasets
 benchmarks/datasets/
+benchmarks/gromacs_vs_quantum/
 
 # Generated benchmark and visualization outputs
 benchmarks/data/*_mopac*.pdb

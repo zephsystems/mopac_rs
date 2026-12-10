@@ -214,6 +214,71 @@ fn test_sp2_dispatcher_routes_below_and_above_crossover() {
         "S1 dispatcher energy mismatch: {:.3e} kcal/mol/at",
         de_per_atom_kcal
     );
+    // SP2 active path skips canonical eigenvalues (homo=lumo=0.0)
+    assert_eq!(res_sp2.homo_energy_ev, 0.0);
+    assert_eq!(res_sp2.lumo_energy_ev, 0.0);
+}
+
+#[test]
+fn test_sp2_d_orbital_threshold_bump_and_persistent_workspace_latch() {
+    let model = Pm6Model;
+
+    // 1. Sulfur-containing molecule (H2S: S has 9-orbital spd basis) must raise effective
+    //    SP2 crossover threshold to >= 2000 orbitals, keeping it on exact faer EVD even when
+    //    `sp2_crossover_orbs` is below its orbital count.
+    let z_h2s = vec![16u8, 1, 1];
+    let coords_h2s = vec![[0.0, 0.0, 0.0], [0.96, 0.94, 0.0], [-0.96, 0.94, 0.0]];
+    let batch_h2s = MolecularBatch::new_for_model(z_h2s, &coords_h2s, &model);
+    assert_eq!(batch_h2s.norbs, 11);
+    let mut ws_s = ScfWorkspace::allocate(batch_h2s.norbs);
+    let opts_low = ScfOptions {
+        sp2_crossover_orbs: 5,
+        sp2_block_tol: 1e-8,
+        ..Default::default()
+    };
+    let res_s = run_rhf_scf_with_options(&batch_h2s, &model, &mut ws_s, &opts_low);
+    assert!(res_s.converged);
+    assert!(
+        res_s.lumo_energy_ev - res_s.homo_energy_ev > 1.0,
+        "Sulfur d-orbital system (<2000 orbs) must stay on faer EVD, got gap={}",
+        res_s.lumo_energy_ev - res_s.homo_energy_ev
+    );
+
+    // 2. Persistent `sp2_latched_off` on ScfWorkspace survives `reset_for_new_geometry`
+    //    across MD steps, keeping subsequent SCF steps on faer without retrying SP2,
+    //    and clears cleanly on full `reset()`.
+    let (z_ala4, coords_ala4) = build_polyalanine_alpha_helix(4);
+    let batch_ala4 = MolecularBatch::new_for_model(z_ala4, &coords_ala4, &model);
+    let mut ws = ScfWorkspace::allocate(batch_ala4.norbs);
+    ws.sp2_latched_off = true;
+    ws.reset_for_new_geometry(false);
+    assert!(
+        ws.sp2_latched_off,
+        "reset_for_new_geometry must preserve sp2_latched_off across BOMD steps"
+    );
+    init_pdiag_density(&batch_ala4, &model, &mut ws);
+    let opts_sp2 = ScfOptions {
+        max_iter: 80,
+        energy_tol_ev: 1e-8,
+        density_tol: 1e-7,
+        use_nddo: true,
+        reuse_density: true,
+        sp2_crossover_orbs: 50,
+        sp2_block_tol: 1e-9,
+        ..Default::default()
+    };
+    let res_latched = run_rhf_scf_with_options(&batch_ala4, &model, &mut ws, &opts_sp2);
+    assert!(res_latched.converged);
+    assert!(
+        res_latched.lumo_energy_ev - res_latched.homo_energy_ev > 1.0,
+        "Latched workspace must stay on faer EVD without re-entering SP2"
+    );
+
+    ws.reset();
+    assert!(
+        !ws.sp2_latched_off,
+        "Full ScfWorkspace::reset() must clear sp2_latched_off for a new system"
+    );
 }
 
 #[test]

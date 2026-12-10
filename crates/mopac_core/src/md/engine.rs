@@ -337,11 +337,7 @@ fn evaluate_energy_and_gradients<P: DensityPredictor>(
             (res, cs, gs)
         } else {
             let reuse = predictor.predict_into(batch, scf_ws);
-            if reuse {
-                scf_ws.reset_for_new_geometry(true);
-            } else {
-                scf_ws.reset();
-            }
+            scf_ws.reset_for_new_geometry(reuse);
             let default_scf = ScfOptions::default();
             let step_opts = ScfOptions {
                 max_iter: options.max_scf_iter,
@@ -365,7 +361,7 @@ fn evaluate_energy_and_gradients<P: DensityPredictor>(
             if !res.converged {
                 fallback_used = true;
                 if options.gbsa.is_some() {
-                    scf_ws.reset();
+                    scf_ws.reset_for_new_geometry(false);
                     let fb_opts = ScfOptions {
                         max_iter: options.max_scf_iter.max(150),
                         level_shift_ev: 8.0,

@@ -380,6 +380,10 @@ pub struct ScfWorkspace {
     pub nddo_fock_plan: Option<crate::integrals::multipoles::NddoFockParallelPlan>,
     /// Optional precomputed two-center Coulomb repulsion matrix Gamma (from GPU or SIMD)
     pub gamma: Option<AlignedMatrix<f64>>,
+    /// Persistent trajectory-level latch disabling SP2 purification after repeated small-gap
+    /// non-convergence on the current system. Reset by `reset()`, preserved by
+    /// `reset_keeping_density()` and `reset_for_new_geometry()`.
+    pub sp2_latched_off: bool,
 }
 
 impl ScfWorkspace {
@@ -402,6 +406,7 @@ impl ScfWorkspace {
             diatomic_pairs: Vec::new(),
             nddo_fock_plan: None,
             gamma: None,
+            sp2_latched_off: false,
         }
     }
 
@@ -419,6 +424,7 @@ impl ScfWorkspace {
         self.diatomic_pairs.clear();
         self.nddo_fock_plan = None;
         self.gamma = None;
+        self.sp2_latched_off = false;
     }
 
     /// Reset workspace for the next stage of SCF while preserving the current density matrix.

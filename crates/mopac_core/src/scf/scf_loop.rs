@@ -335,7 +335,16 @@ pub fn run_rhf_scf_with_options_and_solvation(
     let (enuc, mut cosmo_state, gbsa_state) = prepare_scf_hamiltonian(batch, model, ws, options);
 
     #[cfg(feature = "versor")]
-    let use_sp2 = ws.norbs >= options.sp2_crossover_orbs
+    let has_d_orbitals = batch.basis_types.iter().any(|b| b.num_orbitals() > 4);
+    #[cfg(feature = "versor")]
+    let effective_sp2_crossover = if has_d_orbitals {
+        options.sp2_crossover_orbs.max(2000)
+    } else {
+        options.sp2_crossover_orbs
+    };
+    #[cfg(feature = "versor")]
+    let use_sp2 = !ws.sp2_latched_off
+        && ws.norbs >= effective_sp2_crossover
         && options.sp2_block_tol > 0.0
         && batch.natoms > 0
         && ws.fock.rows == ws.norbs
@@ -439,8 +448,6 @@ pub fn run_rhf_scf_with_options_and_solvation(
 
     #[cfg(feature = "versor")]
     let mut sp2_fail_streak = 0usize;
-    #[cfg(feature = "versor")]
-    let mut sp2_latched_off = false;
 
     ws.diis.reset();
     let mut prev_energy = 0.0f64;
@@ -506,7 +513,7 @@ pub fn run_rhf_scf_with_options_and_solvation(
         // Obtain next idempotent density P_cand = 2 * theta(mu I - F) either via O(N) BCSR SP2
         // (norbs >= sp2_crossover_orbs) or via O(N^3) faer symmetric eigendecomposition.
         #[cfg(feature = "versor")]
-        let used_sp2_this_iter = if !sp2_latched_off {
+        let used_sp2_this_iter = if !ws.sp2_latched_off {
             if let Some(ref mut s_ws) = sp2_ws {
                 let sp2_cfg = versorc_math::sp2::Sp2Config {
                     tau: options.sp2_block_tol,
@@ -527,9 +534,9 @@ pub fn run_rhf_scf_with_options_and_solvation(
                 } else {
                     sp2_fail_streak += 1;
                     if sp2_fail_streak >= 2 {
-                        // Small/collapsed HOMO-LUMO gap detected: latch to exact faer EVD
-                        // for the remainder of this SCF cycle to avoid paying SP2 + EVD twice.
-                        sp2_latched_off = true;
+                        // Small/collapsed HOMO-LUMO gap detected: latch SP2 off on this
+                        // ScfWorkspace across subsequent SCF & BOMD steps on this system.
+                        ws.sp2_latched_off = true;
                     }
                     diagonalize_symmetric_with_work(
                         &ws.fock,
@@ -646,7 +653,7 @@ pub fn run_rhf_scf_with_options_and_solvation(
     }
 
     #[cfg(feature = "versor")]
-    let sp2_active_final = use_sp2 && !sp2_latched_off;
+    let sp2_active_final = use_sp2 && !ws.sp2_latched_off;
     #[cfg(not(feature = "versor"))]
     let sp2_active_final = false;
 
