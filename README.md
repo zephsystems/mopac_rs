@@ -35,11 +35,25 @@ Every single module, parameter table, and integral calculation is empirically ve
 Starting in **`v0.2.1`**, `mopac_core::md` provides production Born-Oppenheimer Molecular Dynamics (`PM6-D3H4` with real coordination-dependent Grimme `D3-zero`, True-SoA ALPB & regularized $\mathcal{Cl}(4,1)$ COSMO solvation, analytical $\mathrm{Cl}(3,0)$ rotor `dcart` gradients, `NvtCsvr` canonical thermostat, `XlBomdK3` / `--features ml-guess` density predictors, automatic $O(N)$ `SP2 BCSR` crossover, and native Mol\* `.dcd`/`.mvs` + OVITO `.extxyz` exports).
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/main/assets/oxytocin_fase3_qcharge_movie.gif" alt="Oxytocin 1.0 ps Quantum BOMD — Real-Time Mulliken Charge Dynamics" width="760">
+  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/main/assets/oxytocin_3_engines_comparison.gif" alt="Oxytocin 1.0 ps Synchronized Comparison: mopac-rs vs xtb vs GROMACS" width="900">
+</p>
+<p align="center">
+  <em>Synchronized 1.0 ps Oxytocin trajectories (2026-12-09 archive, pre-D3-zero fix). Only quantum MD resolves dynamic sulfur charge polarization across the S1-S6 bridge.</em>
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/main/assets/oxytocin_fase3_quantum_render.png" alt="Oxytocin 1.0 ps Quantum BOMD 4-Panel Analysis vs xtb and Classical Force Fields" width="900">
+  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/main/assets/proton_transfer_mopac_vs_gromacs.gif" alt="Asp-His Proton Transfer: mopac-rs vs Classical GROMACS" width="880">
+</p>
+<p align="center">
+  <em>Gas-phase limit (<code>epsilon = 1</code>, 300 fs). In implicit protein-pocket solvent (<code>ALPB epsilon = 4</code>) the ion pair stays H-bonded without collapsing; in bulk water (<code>epsilon = 78.4</code>) the ions separate.</em>
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/main/assets/v021_bomd_benchmark_comparison.png" alt="Quantum MD speed, step breakdown, NVE drift, and Asp-His proton jump" width="940">
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/main/assets/v021_sp2_scaling_and_parity.png" alt="Scaling curve from Ala_4 to Ala_180 showing cubic wall vs sparse O(N) SP2" width="920">
 </p>
 
 ### Physics & Throughput Benchmark vs. `xtb` and `GROMACS 2026.3` (`AMBER99SB-ILDN`)
