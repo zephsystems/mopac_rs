@@ -22,7 +22,7 @@ pub mod thermostat;
 pub use engine::{
     AMU_VEL_SQ_TO_EV, BOLTZMANN_EV_K, DrcEnsemble, DrcFrame, DrcOptions, DrcResult, DrcWorkspace,
     EV_ANGSTROM_AMU_TO_ACCEL, InitialVelocities, SphericalWall, run_bomd, run_bomd_with_callback,
-    run_bomd_with_predictor,
+    run_bomd_with_control, run_bomd_with_predictor, run_bomd_with_predictor_control,
 };
 #[cfg(feature = "ml-guess")]
 pub use ml_guess::{

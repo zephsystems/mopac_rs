@@ -39,10 +39,62 @@ pub struct ElementGpuParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-struct PushConstants {
-    num_atoms: u32,
-    pad0: u32,
-    ev_angstrom_factor: f64,
+pub(crate) struct CoreRepulsionPushConstants {
+    pub num_atoms: u32,
+    pub pad0: u32,
+    pub ev_angstrom_factor: f64,
+}
+
+#[cfg(feature = "cuda")]
+mod cuda_traits {
+    use super::{CoreRepulsionPushConstants, ElementGpuParams, GaussianParamGpu};
+    use versorc_math::gpu::universal::cuda::{DeviceRepr, ValidAsZeroBits};
+    unsafe impl DeviceRepr for GaussianParamGpu {}
+    unsafe impl ValidAsZeroBits for GaussianParamGpu {}
+    unsafe impl DeviceRepr for ElementGpuParams {}
+    unsafe impl ValidAsZeroBits for ElementGpuParams {}
+    unsafe impl DeviceRepr for CoreRepulsionPushConstants {}
+}
+
+pub(crate) fn prepare_element_params_f64(
+    batch: &MolecularBatch,
+    model: &dyn ParameterModel,
+) -> Vec<ElementGpuParams> {
+    let n = batch.natoms;
+    let mut atoms = Vec::with_capacity(n);
+    for i in 0..n {
+        let z = batch.atomic_numbers[i];
+        let p = model
+            .get_element(z)
+            .expect("Unsupported atomic element in batch");
+        let mut g_params = [GaussianParamGpu {
+            a: 0.0,
+            b: 0.0,
+            c: 0.0,
+            pad: 0.0,
+        }; 4];
+        for (k, g_param) in g_params.iter_mut().enumerate().take(p.num_gaussians.min(4)) {
+            *g_param = GaussianParamGpu {
+                a: p.gaussians[k].a,
+                b: p.gaussians[k].b,
+                c: p.gaussians[k].c,
+                pad: 0.0,
+            };
+        }
+        atoms.push(ElementGpuParams {
+            x: batch.x[i],
+            y: batch.y[i],
+            z: batch.z[i],
+            gss: p.gss,
+            alpha: p.alpha,
+            core_charge: p.core_charge,
+            z_cbrt: (z as f64).powf(0.3333),
+            z_num: z as u32,
+            num_gaussians: p.num_gaussians as u32,
+            gaussians: g_params,
+        });
+    }
+    atoms
 }
 
 /// Vulkan compute pipeline for parallel evaluation of pairwise core-core nuclear repulsion.
@@ -86,7 +138,7 @@ impl GpuCoreRepulsionCalculator {
         let push_constant_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .offset(0)
-            .size(std::mem::size_of::<PushConstants>() as u32);
+            .size(std::mem::size_of::<CoreRepulsionPushConstants>() as u32);
 
         let playout_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(std::slice::from_ref(&descriptor_set_layout))
@@ -226,7 +278,7 @@ impl GpuCoreRepulsionCalculator {
             .command_buffer_count(1);
         let cmd = unsafe { device.allocate_command_buffers(&cmd_alloc)?[0] };
 
-        let push_data = PushConstants {
+        let push_data = CoreRepulsionPushConstants {
             num_atoms: n as u32,
             pad0: 0,
             ev_angstrom_factor: EV_ANGSTROM_FACTOR,
@@ -234,7 +286,7 @@ impl GpuCoreRepulsionCalculator {
         let push_bytes = unsafe {
             std::slice::from_raw_parts(
                 &push_data as *const _ as *const u8,
-                std::mem::size_of::<PushConstants>(),
+                std::mem::size_of::<CoreRepulsionPushConstants>(),
             )
         };
 
@@ -302,39 +354,7 @@ impl GpuCoreRepulsionCalculator {
         if n == 0 {
             return Ok(AlignedMatrix::zeroed(0, 0));
         }
-        let mut atoms = Vec::with_capacity(n);
-        for i in 0..n {
-            let z = batch.atomic_numbers[i];
-            let p = model
-                .get_element(z)
-                .expect("Unsupported atomic element in batch");
-            let mut g_params = [GaussianParamGpu {
-                a: 0.0,
-                b: 0.0,
-                c: 0.0,
-                pad: 0.0,
-            }; 4];
-            for (k, g_param) in g_params.iter_mut().enumerate().take(p.num_gaussians.min(4)) {
-                *g_param = GaussianParamGpu {
-                    a: p.gaussians[k].a,
-                    b: p.gaussians[k].b,
-                    c: p.gaussians[k].c,
-                    pad: 0.0,
-                };
-            }
-            atoms.push(ElementGpuParams {
-                x: batch.x[i],
-                y: batch.y[i],
-                z: batch.z[i],
-                gss: p.gss,
-                alpha: p.alpha,
-                core_charge: p.core_charge,
-                z_cbrt: (z as f64).powf(0.3333),
-                z_num: z as u32,
-                num_gaussians: p.num_gaussians as u32,
-                gaussians: g_params,
-            });
-        }
+        let atoms = prepare_element_params_f64(batch, model);
         self.compute_pairwise(&atoms)
     }
 
@@ -359,6 +379,7 @@ impl GpuCoreRepulsionCalculator {
 impl Drop for GpuCoreRepulsionCalculator {
     fn drop(&mut self) {
         unsafe {
+            let _ = self.ctx.device.device_wait_idle();
             self.ctx.device.destroy_pipeline(self.pipeline, None);
             self.ctx
                 .device

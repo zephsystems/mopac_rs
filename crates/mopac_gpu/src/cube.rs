@@ -31,16 +31,195 @@ pub struct AtomDataGpu {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-struct CubePushConstants {
-    nx: u32,
-    ny: u32,
-    nz: u32,
-    natoms: u32,
-    norbs: u32,
-    origin_x: f32,
-    origin_y: f32,
-    origin_z: f32,
-    step_bohr: f32,
+pub(crate) struct CubePushConstants {
+    pub nx: u32,
+    pub ny: u32,
+    pub nz: u32,
+    pub natoms: u32,
+    pub norbs: u32,
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub origin_z: f32,
+    pub step_bohr: f32,
+}
+
+#[cfg(feature = "cuda")]
+mod cuda_traits {
+    use super::{AtomDataGpu, CubePushConstants};
+    use versorc_math::gpu::universal::cuda::{DeviceRepr, ValidAsZeroBits};
+    unsafe impl DeviceRepr for AtomDataGpu {}
+    unsafe impl ValidAsZeroBits for AtomDataGpu {}
+    unsafe impl DeviceRepr for CubePushConstants {}
+}
+
+pub(crate) fn compute_cube_bounds(
+    batch: &MolecularBatch,
+    config: &CubeGridConfig,
+) -> ((usize, usize, usize), [f64; 3], f64) {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+
+    for a in 0..batch.natoms {
+        min_x = min_x.min(batch.x[a]);
+        max_x = max_x.max(batch.x[a]);
+        min_y = min_y.min(batch.y[a]);
+        max_y = max_y.max(batch.y[a]);
+        min_z = min_z.min(batch.z[a]);
+        max_z = max_z.max(batch.z[a]);
+    }
+
+    let pad = config.padding_angstrom;
+    let step_a = config.resolution_angstrom;
+    min_x -= pad;
+    max_x += pad;
+    min_y -= pad;
+    max_y += pad;
+    min_z -= pad;
+    max_z += pad;
+
+    let nx = ((max_x - min_x) / step_a).ceil() as usize + 1;
+    let ny = ((max_y - min_y) / step_a).ceil() as usize + 1;
+    let nz = ((max_z - min_z) / step_a).ceil() as usize + 1;
+
+    let origin_bohr = [
+        min_x * ANGSTROM_TO_BOHR,
+        min_y * ANGSTROM_TO_BOHR,
+        min_z * ANGSTROM_TO_BOHR,
+    ];
+    let step_bohr = step_a * ANGSTROM_TO_BOHR;
+    ((nx, ny, nz), origin_bohr, step_bohr)
+}
+
+pub(crate) struct CubeGridOutput<'a> {
+    pub dims: (usize, usize, usize),
+    pub origin_bohr: [f64; 3],
+    pub step_bohr: f64,
+    pub values: &'a [f64],
+}
+
+pub(crate) fn format_cube_string(
+    batch: &MolecularBatch,
+    model: &dyn ParameterModel,
+    config: &CubeGridConfig,
+    grid: CubeGridOutput<'_>,
+    orbital_meta: Option<(usize, f64)>,
+    backend_label: &str,
+) -> String {
+    let (nx, ny, nz) = grid.dims;
+    let origin_bohr = grid.origin_bohr;
+    let step_bohr = grid.step_bohr;
+    let grid_values = grid.values;
+    let mut out = String::with_capacity(1024 + nx * ny * nz * 14);
+
+    if let Some((orbital_index, orbital_energy_ev)) = orbital_meta {
+        out.push_str(&format!(
+            "MOPAC_RS Molecular Orbital Cube File ({} GPU Accelerated)\n",
+            backend_label
+        ));
+        out.push_str(&format!(
+            "Orbital {} Energy = {:.4} eV\n",
+            orbital_index, orbital_energy_ev
+        ));
+    } else {
+        out.push_str(&format!(
+            "MOPAC_RS Total Electron Density Cube File ({} GPU Accelerated)\n",
+            backend_label
+        ));
+        out.push_str("Total SCF Electron Density rho(r) in e/Bohr^3\n");
+    }
+
+    let atom_header_count = if orbital_meta.is_some() {
+        -(batch.natoms as i64)
+    } else {
+        batch.natoms as i64
+    };
+    out.push_str(&format!(
+        "{:5} {:12.6} {:12.6} {:12.6}\n",
+        atom_header_count, origin_bohr[0], origin_bohr[1], origin_bohr[2]
+    ));
+    out.push_str(&format!(
+        "{:5} {:12.6} {:12.6} {:12.6}\n",
+        nx, step_bohr, 0.0, 0.0
+    ));
+    out.push_str(&format!(
+        "{:5} {:12.6} {:12.6} {:12.6}\n",
+        ny, 0.0, step_bohr, 0.0
+    ));
+    out.push_str(&format!(
+        "{:5} {:12.6} {:12.6} {:12.6}\n",
+        nz, 0.0, 0.0, step_bohr
+    ));
+
+    for a in 0..batch.natoms {
+        let z = batch.atomic_numbers[a];
+        let p = model
+            .get_element(z)
+            .expect("Element params missing in model");
+        let ax = batch.x[a] * ANGSTROM_TO_BOHR;
+        let ay = batch.y[a] * ANGSTROM_TO_BOHR;
+        let az = batch.z[a] * ANGSTROM_TO_BOHR;
+        out.push_str(&format!(
+            "{:5} {:12.6} {:12.6} {:12.6} {:12.6}\n",
+            z, p.core_charge, ax, ay, az
+        ));
+    }
+
+    if let Some((orbital_index, _)) = orbital_meta {
+        out.push_str(&format!("{:5} {:5}\n", 1, orbital_index));
+    }
+
+    mopac_core::export::cube::format_cube_voxels_into(
+        &mut out,
+        grid_values,
+        nx,
+        ny,
+        nz,
+        config.n_threads,
+    );
+    out
+}
+
+pub(crate) fn prepare_cube_atoms(
+    batch: &MolecularBatch,
+    model: &dyn ParameterModel,
+) -> Vec<AtomDataGpu> {
+    let mut atoms = Vec::with_capacity(batch.natoms);
+    for a in 0..batch.natoms {
+        let z = batch.atomic_numbers[a];
+        let p = model
+            .get_element(z)
+            .expect("Element params missing in model");
+        let ax = (batch.x[a] * ANGSTROM_TO_BOHR) as f32;
+        let ay = (batch.y[a] * ANGSTROM_TO_BOHR) as f32;
+        let az = (batch.z[a] * ANGSTROM_TO_BOHR) as f32;
+        let (norm_s, norm_p, norm_d) = compute_sto_norms_f32(z, p.zs, p.zp, p.zd);
+
+        let basis_type = match batch.basis_types[a] {
+            BasisType::S => 0,
+            BasisType::SP => 1,
+            BasisType::SPD => 2,
+        };
+
+        atoms.push(AtomDataGpu {
+            x: ax,
+            y: ay,
+            z: az,
+            zs: p.zs as f32,
+            zp: p.zp as f32,
+            zd: p.zd as f32,
+            norm_s,
+            norm_p,
+            norm_d,
+            z_num: z as u32,
+            offset: batch.orbital_offsets[a] as u32,
+            basis_type,
+        });
+    }
+    atoms
 }
 
 #[inline(always)]
@@ -189,39 +368,7 @@ impl GpuCubeEvaluator {
         batch: &MolecularBatch,
         model: &dyn ParameterModel,
     ) -> Vec<AtomDataGpu> {
-        let mut atoms = Vec::with_capacity(batch.natoms);
-        for a in 0..batch.natoms {
-            let z = batch.atomic_numbers[a];
-            let p = model
-                .get_element(z)
-                .expect("Element params missing in model");
-            let ax = (batch.x[a] * ANGSTROM_TO_BOHR) as f32;
-            let ay = (batch.y[a] * ANGSTROM_TO_BOHR) as f32;
-            let az = (batch.z[a] * ANGSTROM_TO_BOHR) as f32;
-            let (norm_s, norm_p, norm_d) = compute_sto_norms_f32(z, p.zs, p.zp, p.zd);
-
-            let basis_type = match batch.basis_types[a] {
-                BasisType::S => 0,
-                BasisType::SP => 1,
-                BasisType::SPD => 2,
-            };
-
-            atoms.push(AtomDataGpu {
-                x: ax,
-                y: ay,
-                z: az,
-                zs: p.zs as f32,
-                zp: p.zp as f32,
-                zd: p.zd as f32,
-                norm_s,
-                norm_p,
-                norm_d,
-                z_num: z as u32,
-                offset: batch.orbital_offsets[a] as u32,
-                basis_type,
-            });
-        }
-        atoms
+        prepare_cube_atoms(batch, model)
     }
 
     /// Computes the 3D scalar grid for a Molecular Orbital on GPU.
@@ -236,7 +383,7 @@ impl GpuCubeEvaluator {
     ) -> Result<Vec<f64>, VulkanError> {
         let (nx, ny, nz) = dimensions;
         let total_voxels = nx * ny * nz;
-        if total_voxels == 0 || batch.natoms == 0 {
+        if total_voxels == 0 || batch.natoms == 0 || mo_coefficients.is_empty() {
             return Ok(vec![0.0; total_voxels]);
         }
 
@@ -464,7 +611,7 @@ impl GpuCubeEvaluator {
     ) -> Result<Vec<f64>, VulkanError> {
         let (nx, ny, nz) = dimensions;
         let total_voxels = nx * ny * nz;
-        if total_voxels == 0 || batch.natoms == 0 {
+        if total_voxels == 0 || batch.natoms == 0 || batch.norbs == 0 {
             return Ok(vec![0.0; total_voxels]);
         }
 
@@ -695,43 +842,7 @@ impl GpuCubeEvaluator {
         orbital_energy_ev: f64,
         config: &CubeGridConfig,
     ) -> Result<String, VulkanError> {
-        let mut min_x = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        let mut min_z = f64::INFINITY;
-        let mut max_z = f64::NEG_INFINITY;
-
-        for a in 0..batch.natoms {
-            min_x = min_x.min(batch.x[a]);
-            max_x = max_x.max(batch.x[a]);
-            min_y = min_y.min(batch.y[a]);
-            max_y = max_y.max(batch.y[a]);
-            min_z = min_z.min(batch.z[a]);
-            max_z = max_z.max(batch.z[a]);
-        }
-
-        let pad = config.padding_angstrom;
-        let step_a = config.resolution_angstrom;
-
-        min_x -= pad;
-        max_x += pad;
-        min_y -= pad;
-        max_y += pad;
-        min_z -= pad;
-        max_z += pad;
-
-        let nx = ((max_x - min_x) / step_a).ceil() as usize + 1;
-        let ny = ((max_y - min_y) / step_a).ceil() as usize + 1;
-        let nz = ((max_z - min_z) / step_a).ceil() as usize + 1;
-
-        let origin_bohr = [
-            min_x * ANGSTROM_TO_BOHR,
-            min_y * ANGSTROM_TO_BOHR,
-            min_z * ANGSTROM_TO_BOHR,
-        ];
-        let step_bohr = step_a * ANGSTROM_TO_BOHR;
-
+        let ((nx, ny, nz), origin_bohr, step_bohr) = compute_cube_bounds(batch, config);
         let grid_values = self.compute_orbital_grid(
             batch,
             model,
@@ -740,62 +851,19 @@ impl GpuCubeEvaluator {
             step_bohr,
             (nx, ny, nz),
         )?;
-
-        let mut out = String::with_capacity(1024 + nx * ny * nz * 14);
-
-        out.push_str("MOPAC_RS Molecular Orbital Cube File (Vulkan GPU Accelerated)\n");
-        out.push_str(&format!(
-            "Orbital {} Energy = {:.4} eV\n",
-            orbital_index, orbital_energy_ev
-        ));
-
-        out.push_str(&format!(
-            "{:5} {:12.6} {:12.6} {:12.6}\n",
-            -(batch.natoms as i64),
-            origin_bohr[0],
-            origin_bohr[1],
-            origin_bohr[2]
-        ));
-
-        out.push_str(&format!(
-            "{:5} {:12.6} {:12.6} {:12.6}\n",
-            nx, step_bohr, 0.0, 0.0
-        ));
-        out.push_str(&format!(
-            "{:5} {:12.6} {:12.6} {:12.6}\n",
-            ny, 0.0, step_bohr, 0.0
-        ));
-        out.push_str(&format!(
-            "{:5} {:12.6} {:12.6} {:12.6}\n",
-            nz, 0.0, 0.0, step_bohr
-        ));
-
-        for a in 0..batch.natoms {
-            let z = batch.atomic_numbers[a];
-            let p = model
-                .get_element(z)
-                .expect("Element params missing in model");
-            let ax = batch.x[a] * ANGSTROM_TO_BOHR;
-            let ay = batch.y[a] * ANGSTROM_TO_BOHR;
-            let az = batch.z[a] * ANGSTROM_TO_BOHR;
-            out.push_str(&format!(
-                "{:5} {:12.6} {:12.6} {:12.6} {:12.6}\n",
-                z, p.core_charge, ax, ay, az
-            ));
-        }
-
-        out.push_str(&format!("{:5} {:5}\n", 1, orbital_index));
-
-        mopac_core::export::cube::format_cube_voxels_into(
-            &mut out,
-            &grid_values,
-            nx,
-            ny,
-            nz,
-            config.n_threads,
-        );
-
-        Ok(out)
+        Ok(format_cube_string(
+            batch,
+            model,
+            config,
+            CubeGridOutput {
+                dims: (nx, ny, nz),
+                origin_bohr,
+                step_bohr,
+                values: &grid_values,
+            },
+            Some((orbital_index, orbital_energy_ev)),
+            "Vulkan",
+        ))
     }
 
     /// Generates a complete Gaussian Cube formatted string for Total Electron Density on GPU.
@@ -806,43 +874,7 @@ impl GpuCubeEvaluator {
         density_matrix: &AlignedMatrix<f64>,
         config: &CubeGridConfig,
     ) -> Result<String, VulkanError> {
-        let mut min_x = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        let mut min_z = f64::INFINITY;
-        let mut max_z = f64::NEG_INFINITY;
-
-        for a in 0..batch.natoms {
-            min_x = min_x.min(batch.x[a]);
-            max_x = max_x.max(batch.x[a]);
-            min_y = min_y.min(batch.y[a]);
-            max_y = max_y.max(batch.y[a]);
-            min_z = min_z.min(batch.z[a]);
-            max_z = max_z.max(batch.z[a]);
-        }
-
-        let pad = config.padding_angstrom;
-        let step_a = config.resolution_angstrom;
-
-        min_x -= pad;
-        max_x += pad;
-        min_y -= pad;
-        max_y += pad;
-        min_z -= pad;
-        max_z += pad;
-
-        let nx = ((max_x - min_x) / step_a).ceil() as usize + 1;
-        let ny = ((max_y - min_y) / step_a).ceil() as usize + 1;
-        let nz = ((max_z - min_z) / step_a).ceil() as usize + 1;
-
-        let origin_bohr = [
-            min_x * ANGSTROM_TO_BOHR,
-            min_y * ANGSTROM_TO_BOHR,
-            min_z * ANGSTROM_TO_BOHR,
-        ];
-        let step_bohr = step_a * ANGSTROM_TO_BOHR;
-
+        let ((nx, ny, nz), origin_bohr, step_bohr) = compute_cube_bounds(batch, config);
         let grid_values = self.compute_density_grid(
             batch,
             model,
@@ -851,54 +883,19 @@ impl GpuCubeEvaluator {
             step_bohr,
             (nx, ny, nz),
         )?;
-
-        let mut out = String::with_capacity(1024 + nx * ny * nz * 14);
-
-        out.push_str("MOPAC_RS Total Electron Density Cube File (Vulkan GPU Accelerated)\n");
-        out.push_str("Total SCF Electron Density rho(r) in e/Bohr^3\n");
-
-        out.push_str(&format!(
-            "{:5} {:12.6} {:12.6} {:12.6}\n",
-            batch.natoms, origin_bohr[0], origin_bohr[1], origin_bohr[2]
-        ));
-
-        out.push_str(&format!(
-            "{:5} {:12.6} {:12.6} {:12.6}\n",
-            nx, step_bohr, 0.0, 0.0
-        ));
-        out.push_str(&format!(
-            "{:5} {:12.6} {:12.6} {:12.6}\n",
-            ny, 0.0, step_bohr, 0.0
-        ));
-        out.push_str(&format!(
-            "{:5} {:12.6} {:12.6} {:12.6}\n",
-            nz, 0.0, 0.0, step_bohr
-        ));
-
-        for a in 0..batch.natoms {
-            let z = batch.atomic_numbers[a];
-            let p = model
-                .get_element(z)
-                .expect("Element params missing in model");
-            let ax = batch.x[a] * ANGSTROM_TO_BOHR;
-            let ay = batch.y[a] * ANGSTROM_TO_BOHR;
-            let az = batch.z[a] * ANGSTROM_TO_BOHR;
-            out.push_str(&format!(
-                "{:5} {:12.6} {:12.6} {:12.6} {:12.6}\n",
-                z, p.core_charge, ax, ay, az
-            ));
-        }
-
-        mopac_core::export::cube::format_cube_voxels_into(
-            &mut out,
-            &grid_values,
-            nx,
-            ny,
-            nz,
-            config.n_threads,
-        );
-
-        Ok(out)
+        Ok(format_cube_string(
+            batch,
+            model,
+            config,
+            CubeGridOutput {
+                dims: (nx, ny, nz),
+                origin_bohr,
+                step_bohr,
+                values: &grid_values,
+            },
+            None,
+            "Vulkan",
+        ))
     }
 }
 
@@ -906,6 +903,7 @@ impl Drop for GpuCubeEvaluator {
     fn drop(&mut self) {
         let device = &self.ctx.device;
         unsafe {
+            let _ = device.device_wait_idle();
             device.destroy_pipeline(self.orbital_pipeline, None);
             device.destroy_pipeline_layout(self.orbital_pipeline_layout, None);
             device.destroy_descriptor_set_layout(self.orbital_desc_layout, None);

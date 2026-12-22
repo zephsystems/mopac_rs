@@ -5,102 +5,132 @@
 
 use super::hybrid::construct_initial_lmos;
 use super::lewis::construct_lewis_structure;
-use super::locmin::execute_jacobi_sweep;
+use super::locmin::{JacobiScratch, evaluate_diagonal_fock, execute_jacobi_sweep_with_scratch};
 use super::types::{Lmo, MozymeOptions, MozymeResult};
 use crate::corrections::DispersionModel;
 use crate::corrections::dispersion::compute_dispersion_energy;
+use crate::fock::fock_builder::build_fock_nddo_with_plan;
+use crate::hamiltonian::external_charges::{
+    apply_external_charges_to_hcore, compute_external_charges_core_energy,
+};
 use crate::integrals::core_repulsion::compute_total_core_repulsion;
+use crate::integrals::multipoles::{NDDO_FOCK_PARALLEL_WORK_THRESHOLD, NddoFockParallelPlan};
 use crate::parameters::ParameterModel;
 use crate::properties::heat::compute_heat_of_formation;
+use crate::scf::density::compute_electronic_energy;
 use crate::scf::eigensolver::diagonalize_symmetric;
-use crate::types::{AlignedMatrix, AlignedVec64, MolecularBatch};
+use crate::types::{
+    AlignedMatrix, AlignedVec64, IterationControl, IterationProgress, MolecularBatch,
+};
+use faer::{Accum, Mat, MatMut, MatRef};
+
+fn write_lmos_to_dense(lmos: &[Lmo], norbs: usize) -> Mat<f64> {
+    let ncols = lmos.len();
+    let mut mat = Mat::<f64>::zeros(norbs, ncols);
+    for (col, lmo) in lmos.iter().enumerate() {
+        for (idx, &ao) in lmo.ao_indices.iter().enumerate() {
+            mat[(ao, col)] = lmo.coeffs[idx];
+        }
+    }
+    mat
+}
+
+fn extract_dense_column_into_lmo(batch: &MolecularBatch, col_data: &[f64], lmo: &mut Lmo) {
+    lmo.ao_indices.clear();
+    lmo.coeffs.clear();
+    let mut max_ao = 0usize;
+    let mut max_val = 0.0f64;
+    for (ao, &c) in col_data.iter().enumerate() {
+        if c.abs() > max_val.abs() {
+            max_val = c;
+            max_ao = ao;
+        }
+        if c.abs() >= 1e-6 {
+            lmo.ao_indices.push(ao);
+            lmo.coeffs.push(c);
+        }
+    }
+    if lmo.ao_indices.is_empty() && !col_data.is_empty() {
+        lmo.ao_indices.push(max_ao);
+        lmo.coeffs.push(max_val);
+    }
+    let norm: f64 = lmo.coeffs.iter().map(|&x| x * x).sum::<f64>().sqrt();
+    if norm > 1e-14 {
+        let inv = 1.0 / norm;
+        for c in &mut lmo.coeffs {
+            *c *= inv;
+        }
+    }
+    lmo.update_atom_indices_from_aos(batch);
+}
 
 /// Orthonormalize occupied LMOs via Löwdin symmetric orthogonalization: C_occ <- C_occ * (C_occ^T C_occ)^(-1/2).
 #[allow(clippy::needless_range_loop)]
 pub fn orthogonalize_occupied_lmos(batch: &MolecularBatch, occupied_lmos: &mut [Lmo]) {
     let norbs = batch.norbs;
     let n_occ = occupied_lmos.len();
-    if n_occ <= 1 {
+    if n_occ <= 1 || norbs == 0 {
         return;
     }
 
-    // 1. Build overlap matrix S_ij = <phi_i | phi_j>
-    let mut s_mat = AlignedMatrix::zeroed(n_occ, n_occ);
-    for (i, lmo_i) in occupied_lmos.iter().enumerate() {
-        for (j, lmo_j) in occupied_lmos.iter().enumerate() {
-            let mut ov = 0.0;
-            for (idx_a, &ao_a) in lmo_i.ao_indices.iter().enumerate() {
-                for (idx_b, &ao_b) in lmo_j.ao_indices.iter().enumerate() {
-                    if ao_a == ao_b {
-                        ov += lmo_i.coeffs[idx_a] * lmo_j.coeffs[idx_b];
-                    }
-                }
-            }
-            s_mat.set(i, j, ov);
-        }
+    let c_occ = write_lmos_to_dense(occupied_lmos, norbs);
+    let par = crate::threading::faer_par(norbs.max(n_occ), 32);
+
+    // 1. S = C_occ^T * C_occ
+    let mut s_aligned = AlignedMatrix::zeroed(n_occ, n_occ);
+    {
+        let s_mut = MatMut::from_row_major_slice_mut(&mut s_aligned.data[..], n_occ, n_occ);
+        faer::linalg::matmul::matmul(
+            s_mut,
+            Accum::Replace,
+            c_occ.as_ref().transpose(),
+            c_occ.as_ref(),
+            1.0,
+            par,
+        );
     }
 
-    // 2. Diagonalize S using proven real symmetric Jacobi eigensolver
+    // 2. Diagonalize S
     let mut eigenvalues = AlignedVec64::zeroed(n_occ);
     let mut eigenvectors = AlignedMatrix::zeroed(n_occ, n_occ);
-    diagonalize_symmetric(&s_mat, &mut eigenvalues, &mut eigenvectors);
+    diagonalize_symmetric(&s_aligned, &mut eigenvalues, &mut eigenvectors);
 
-    // 3. Compute S^(-1/2) = V * diag(lambda^(-1/2)) * V^T
-    let mut s_inv_sqrt = vec![vec![0.0f64; n_occ]; n_occ];
-    for i in 0..n_occ {
-        for j in 0..n_occ {
-            let mut sum = 0.0;
-            for k in 0..n_occ {
-                let lambda_k = eigenvalues[k].max(1e-8);
-                sum += eigenvectors.get(i, k) * (1.0 / lambda_k.sqrt()) * eigenvectors.get(j, k);
-            }
-            s_inv_sqrt[i][j] = sum;
+    // 3. S^(-1/2) = V * diag(lambda^(-1/2)) * V^T via GEMM
+    let v_ref = MatRef::from_row_major_slice(&eigenvectors.data[..], n_occ, n_occ);
+    let mut v_scaled = Mat::<f64>::zeros(n_occ, n_occ);
+    for col in 0..n_occ {
+        let inv_sqrt = 1.0 / eigenvalues[col].max(1e-8).sqrt();
+        for row in 0..n_occ {
+            v_scaled[(row, col)] = v_ref[(row, col)] * inv_sqrt;
         }
     }
+    let mut s_inv_sqrt = Mat::<f64>::zeros(n_occ, n_occ);
+    faer::linalg::matmul::matmul(
+        s_inv_sqrt.as_mut(),
+        Accum::Replace,
+        v_scaled.as_ref(),
+        v_ref.transpose(),
+        1.0,
+        par,
+    );
 
-    // 4. Transform occupied LMOs: C_ortho[i] = sum_j S^(-1/2)[j][i] * C[j]
-    let mut c_dense = vec![vec![0.0f64; norbs]; n_occ];
-    for (i, lmo) in occupied_lmos.iter().enumerate() {
-        for (idx, &ao) in lmo.ao_indices.iter().enumerate() {
-            c_dense[i][ao] = lmo.coeffs[idx];
-        }
-    }
+    // 4. C_ortho = C_occ * S^(-1/2)
+    let mut c_ortho = Mat::<f64>::zeros(norbs, n_occ);
+    faer::linalg::matmul::matmul(
+        c_ortho.as_mut(),
+        Accum::Replace,
+        c_occ.as_ref(),
+        s_inv_sqrt.as_ref(),
+        1.0,
+        par,
+    );
 
+    let mut col_buf = vec![0.0f64; norbs];
     for i in 0..n_occ {
-        let mut new_coeffs_full = vec![0.0f64; norbs];
-        for j in 0..n_occ {
-            let factor = s_inv_sqrt[j][i];
-            for ao in 0..norbs {
-                new_coeffs_full[ao] += factor * c_dense[j][ao];
-            }
-        }
-
-        let mut ao_indices = Vec::new();
-        let mut coeffs = Vec::new();
         for ao in 0..norbs {
-            if new_coeffs_full[ao].abs() >= 1e-6 {
-                ao_indices.push(ao);
-                coeffs.push(new_coeffs_full[ao]);
-            }
+            col_buf[ao] = c_ortho[(ao, i)];
         }
-        if ao_indices.is_empty() {
-            let (max_ao, &max_val) = new_coeffs_full
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
-                .unwrap();
-            ao_indices.push(max_ao);
-            coeffs.push(max_val);
-        }
-        let norm: f64 = coeffs.iter().map(|&x| x * x).sum::<f64>().sqrt();
-        if norm > 1e-14 {
-            for c in &mut coeffs {
-                *c /= norm;
-            }
-        }
-        occupied_lmos[i].ao_indices = ao_indices;
-        occupied_lmos[i].coeffs = coeffs;
-        occupied_lmos[i].update_atom_indices_from_aos(batch);
+        extract_dense_column_into_lmo(batch, &col_buf, &mut occupied_lmos[i]);
     }
 }
 
@@ -112,90 +142,205 @@ pub fn project_virtual_lmos_from_occupied(
     virtual_lmos: &mut [Lmo],
 ) {
     let norbs = batch.norbs;
-    for virt in virtual_lmos.iter_mut() {
-        let mut c_virt = vec![0.0f64; norbs];
-        for (idx, &ao) in virt.ao_indices.iter().enumerate() {
-            c_virt[ao] = virt.coeffs[idx];
-        }
+    let n_occ = occupied_lmos.len();
+    let n_virt = virtual_lmos.len();
+    if n_occ == 0 || n_virt == 0 || norbs == 0 {
+        return;
+    }
 
-        // Gram-Schmidt projection against all orthonormal occupied LMOs
-        for occ in occupied_lmos {
-            let mut dot = 0.0;
-            for (idx, &ao) in occ.ao_indices.iter().enumerate() {
-                dot += occ.coeffs[idx] * c_virt[ao];
-            }
-            if dot.abs() > 1e-14 {
-                for (idx, &ao) in occ.ao_indices.iter().enumerate() {
-                    c_virt[ao] -= dot * occ.coeffs[idx];
-                }
-            }
-        }
+    let c_occ = write_lmos_to_dense(occupied_lmos, norbs);
+    let mut c_virt = write_lmos_to_dense(virtual_lmos, norbs);
+    let par = crate::threading::faer_par(norbs.max(n_virt), 32);
 
-        let norm: f64 = c_virt.iter().map(|&x| x * x).sum::<f64>().sqrt();
-        if norm > 1e-12 {
-            for x in &mut c_virt {
-                *x /= norm;
-            }
-        }
+    // Overlap_ov = C_occ^T * C_virt  (n_occ x n_virt)
+    let mut ov = Mat::<f64>::zeros(n_occ, n_virt);
+    faer::linalg::matmul::matmul(
+        ov.as_mut(),
+        Accum::Replace,
+        c_occ.as_ref().transpose(),
+        c_virt.as_ref(),
+        1.0,
+        par,
+    );
 
-        let mut ao_indices = Vec::new();
-        let mut coeffs = Vec::new();
-        for (ao, &c) in c_virt.iter().enumerate() {
-            if c.abs() >= 1e-6 {
-                ao_indices.push(ao);
-                coeffs.push(c);
-            }
+    // C_virt <- C_virt - C_occ * ov
+    faer::linalg::matmul::matmul(
+        c_virt.as_mut(),
+        Accum::Add,
+        c_occ.as_ref(),
+        ov.as_ref(),
+        -1.0,
+        par,
+    );
+
+    let mut col_buf = vec![0.0f64; norbs];
+    for a in 0..n_virt {
+        for ao in 0..norbs {
+            col_buf[ao] = c_virt[(ao, a)];
         }
-        if ao_indices.is_empty() {
-            let (max_ao, &max_val) = c_virt
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
-                .unwrap();
-            ao_indices.push(max_ao);
-            coeffs.push(max_val);
-        }
-        let norm_pruned: f64 = coeffs.iter().map(|&x| x * x).sum::<f64>().sqrt();
-        if norm_pruned > 1e-14 {
-            for val in &mut coeffs {
-                *val /= norm_pruned;
-            }
-        }
-        virt.ao_indices = ao_indices;
-        virt.coeffs = coeffs;
-        virt.update_atom_indices_from_aos(batch);
+        extract_dense_column_into_lmo(batch, &col_buf, &mut virtual_lmos[a]);
     }
 }
 
 /// Reconstruct the molecular density matrix P = 2 * sum_{i in occ} phi_i phi_i^T.
 pub fn construct_density_from_lmos(
-    _norbs: usize,
+    norbs: usize,
     occupied_lmos: &[Lmo],
     density: &mut AlignedMatrix<f64>,
 ) {
-    density.fill_zero();
-    for lmo in occupied_lmos {
-        let n = lmo.ao_indices.len();
-        for i in 0..n {
-            let mu = lmo.ao_indices[i];
-            let c_mu = lmo.coeffs[i];
-            for j in 0..n {
-                let nu = lmo.ao_indices[j];
-                let c_nu = lmo.coeffs[j];
-                density.add(mu, nu, 2.0 * c_mu * c_nu);
-            }
+    let n_occ = occupied_lmos.len();
+    if n_occ == 0 || norbs == 0 {
+        density.fill_zero();
+        return;
+    }
+    let c_occ = write_lmos_to_dense(occupied_lmos, norbs);
+    let par = crate::threading::faer_par(norbs.max(n_occ), 32);
+    let p_mut = MatMut::from_row_major_slice_mut(&mut density.data[..norbs * norbs], norbs, norbs);
+    faer::linalg::matmul::matmul(
+        p_mut,
+        Accum::Replace,
+        c_occ.as_ref(),
+        c_occ.as_ref().transpose(),
+        2.0,
+        par,
+    );
+}
+
+/// Adjust occupied/virtual LMO partitioning so `occupied_lmos.len() == n_occ_target` exactly
+/// (handles charged/zwitterionic systems where Lewis heuristic differs by +/- pairs).
+fn balance_lmo_occupation(
+    occupied_lmos: &mut Vec<Lmo>,
+    virtual_lmos: &mut Vec<Lmo>,
+    h_core: &AlignedMatrix<f64>,
+    n_occ_target: usize,
+) {
+    if occupied_lmos.len() == n_occ_target {
+        return;
+    }
+    if occupied_lmos.len() < n_occ_target {
+        let needed = n_occ_target - occupied_lmos.len();
+        let mut scored: Vec<(usize, f64)> = virtual_lmos
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| (idx, evaluate_diagonal_fock(l, h_core)))
+            .collect();
+        scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut take_indices: Vec<usize> = scored
+            .into_iter()
+            .take(needed)
+            .map(|(idx, _)| idx)
+            .collect();
+        take_indices.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in take_indices {
+            let mut lmo = virtual_lmos.remove(idx);
+            lmo.is_occupied = true;
+            occupied_lmos.push(lmo);
         }
+    } else {
+        let excess = occupied_lmos.len() - n_occ_target;
+        let mut scored: Vec<(usize, f64)> = occupied_lmos
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| (idx, evaluate_diagonal_fock(l, h_core)))
+            .collect();
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut drop_indices: Vec<usize> = scored
+            .into_iter()
+            .take(excess)
+            .map(|(idx, _)| idx)
+            .collect();
+        drop_indices.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in drop_indices {
+            let mut lmo = occupied_lmos.remove(idx);
+            lmo.is_occupied = false;
+            virtual_lmos.push(lmo);
+        }
+    }
+    for (idx, lmo) in occupied_lmos.iter_mut().enumerate() {
+        lmo.index = idx;
+    }
+    let offset = occupied_lmos.len();
+    for (idx, lmo) in virtual_lmos.iter_mut().enumerate() {
+        lmo.index = offset + idx;
     }
 }
 
-/// Run the full MOZYME Linear Scaling SCF Calculation.
+/// Run the full MOZYME Linear Scaling SCF Calculation (panics on invalid electron parity).
 pub fn run_mozyme_scf(
     batch: &MolecularBatch,
     model: &dyn ParameterModel,
     dispersion: Option<DispersionModel>,
     options: &MozymeOptions,
 ) -> MozymeResult {
+    run_mozyme_scf_checked_with_callback::<fn(IterationProgress) -> IterationControl>(
+        batch, model, dispersion, options, None,
+    )
+    .expect("Invalid electronic configuration for closed-shell MOZYME SCF")
+}
+
+/// Run the full MOZYME Linear Scaling SCF Calculation with chemical parity validation.
+pub fn run_mozyme_scf_checked(
+    batch: &MolecularBatch,
+    model: &dyn ParameterModel,
+    dispersion: Option<DispersionModel>,
+    options: &MozymeOptions,
+) -> Result<MozymeResult, String> {
+    run_mozyme_scf_checked_with_callback::<fn(IterationProgress) -> IterationControl>(
+        batch, model, dispersion, options, None,
+    )
+}
+
+/// Run MOZYME Linear Scaling SCF with parity validation and optional per-iteration progress/abort callback.
+pub fn run_mozyme_scf_checked_with_callback<F>(
+    batch: &MolecularBatch,
+    model: &dyn ParameterModel,
+    dispersion: Option<DispersionModel>,
+    options: &MozymeOptions,
+    mut callback: Option<&mut F>,
+) -> Result<MozymeResult, String>
+where
+    F: FnMut(IterationProgress) -> IterationControl,
+{
     let norbs = batch.norbs;
+    if batch.natoms == 0 {
+        return Err("MOZYME requires at least one atom".to_string());
+    }
+
+    let mut total_valence = 0.0;
+    for &z in &batch.atomic_numbers {
+        if let Some(p) = model.get_element(z) {
+            total_valence += p.core_charge;
+        } else {
+            return Err(format!(
+                "Unsupported element Z={} for semi-empirical method '{}'",
+                z,
+                model.name()
+            ));
+        }
+    }
+
+    let nelec_signed = total_valence.round() as i64 - options.charge as i64;
+    if nelec_signed <= 0 {
+        return Err(format!(
+            "MOZYME system has non-positive valence electron count ({}) with charge {}",
+            nelec_signed, options.charge
+        ));
+    }
+    if nelec_signed % 2 != 0 {
+        return Err(format!(
+            "MOZYME closed-shell RHF requires an even number of valence electrons (got {} valence electrons with charge={}). Check missing hydrogens/protonation or adjust charge.",
+            nelec_signed, options.charge
+        ));
+    }
+    let n_occ_target = (nelec_signed as usize) / 2;
+    if n_occ_target > norbs {
+        return Err(format!(
+            "Occupied orbital count ({}) exceeds total basis functions ({})",
+            n_occ_target, norbs
+        ));
+    }
+
+    let t_start = std::time::Instant::now();
 
     // 1. Construct Lewis chemical topology and connectivity
     let lewis = construct_lewis_structure(batch);
@@ -204,21 +349,31 @@ pub fn run_mozyme_scf(
     let (mut occupied_lmos, mut virtual_lmos) = construct_initial_lmos(batch, &lewis);
 
     let diatomic_pairs = crate::integrals::multipoles::precompute_diatomic_pairs(batch, model);
+    let mut fock_plan =
+        NddoFockParallelPlan::build(&diatomic_pairs, norbs, NDDO_FOCK_PARALLEL_WORK_THRESHOLD);
 
-    // 3. Build one-electron core Hamiltonian H_core (NDDO)
+    // 3. Build one-electron core Hamiltonian H_core (NDDO) + optional QM/MM external charges
     let mut h_core = AlignedMatrix::zeroed(norbs, norbs);
     crate::hamiltonian::hcore::build_hcore_nddo(batch, model, &diatomic_pairs, &mut h_core);
+    let mut core_repulsion_ev = compute_total_core_repulsion(batch, model);
+    if let Some(ref ext_charges) = options.external_charges
+        && !ext_charges.is_empty()
+    {
+        apply_external_charges_to_hcore(batch, model, ext_charges, &mut h_core);
+        core_repulsion_ev += compute_external_charges_core_energy(batch, model, ext_charges);
+    }
 
-    // 4. Compute nuclear core-core repulsion energy
-    let core_repulsion_ev = compute_total_core_repulsion(batch, model);
+    balance_lmo_occupation(&mut occupied_lmos, &mut virtual_lmos, &h_core, n_occ_target);
 
-    // 5. Initialize density and Fock matrices
+    // 4. Initialize density and Fock matrices
     orthogonalize_occupied_lmos(batch, &mut occupied_lmos);
     project_virtual_lmos_from_occupied(batch, &occupied_lmos, &mut virtual_lmos);
     let mut density = AlignedMatrix::zeroed(norbs, norbs);
     construct_density_from_lmos(norbs, &occupied_lmos, &mut density);
 
     let mut fock = AlignedMatrix::zeroed(norbs, norbs);
+    let mut new_density = AlignedMatrix::zeroed(norbs, norbs);
+    let mut jacobi_scratch = JacobiScratch::new(norbs, occupied_lmos.len(), virtual_lmos.len());
 
     let mut prev_energy = 0.0f64;
     let mut electronic_energy_ev = 0.0f64;
@@ -226,33 +381,26 @@ pub fn run_mozyme_scf(
     let mut converged = false;
     let mut iteration = 0;
 
-    // 6. Macro-SCF iterative minimization loop
+    // 5. Macro-SCF iterative minimization loop
     while iteration < options.max_iter {
         iteration += 1;
 
-        // Build current Fock matrix F = H_core + G(P) using full NDDO diatomic multipoles
-        crate::fock::fock_builder::build_fock_nddo(
+        build_fock_nddo_with_plan(
             batch,
             model,
             &diatomic_pairs,
             &h_core,
             &density,
             &mut fock,
+            fock_plan.as_mut(),
         );
 
-        // Compute electronic energy E_elec = 0.5 * Tr[P * (H_core + F)]
-        let mut e_elec = 0.0;
-        for i in 0..norbs {
-            for j in 0..norbs {
-                e_elec += 0.5 * density.get(i, j) * (h_core.get(i, j) + fock.get(i, j));
-            }
-        }
-        electronic_energy_ev = e_elec;
+        electronic_energy_ev = compute_electronic_energy(&density, &h_core, &fock);
         total_energy_ev = electronic_energy_ev + core_repulsion_ev;
 
         let delta_e = (total_energy_ev - prev_energy).abs();
 
-        if options.verbose {
+        if options.verbose && callback.is_none() {
             println!(
                 "MOZYME Iteration {:3}: Etot = {:.8} eV, DeltaE = {:.8} eV",
                 iteration, total_energy_ev, delta_e
@@ -262,12 +410,30 @@ pub fn run_mozyme_scf(
         // Inner 2x2 Jacobi rotation sweeps
         let mut max_grad = 0.0;
         for _sweep in 0..options.max_jacobi_sweeps {
-            let (grad, rotations) =
-                execute_jacobi_sweep(batch, &mut occupied_lmos, &mut virtual_lmos, &fock, options);
+            let (grad, rotations) = execute_jacobi_sweep_with_scratch(
+                batch,
+                &mut occupied_lmos,
+                &mut virtual_lmos,
+                &fock,
+                options,
+                &mut jacobi_scratch,
+            );
             max_grad = grad;
             if rotations == 0 || grad < options.jacobi_tol {
                 break;
             }
+        }
+
+        if let Some(cb) = callback.as_deref_mut()
+            && cb(IterationProgress {
+                iteration,
+                total_energy_ev,
+                delta_e_ev: delta_e,
+                residual: max_grad,
+                elapsed_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+            }) == IterationControl::Abort
+        {
+            return Err("MOZYME SCF calculation aborted by signal or timeout".to_string());
         }
 
         // Orthonormalize occupied LMOs to preserve strict idempotency and trace conservation
@@ -275,16 +441,11 @@ pub fn run_mozyme_scf(
         project_virtual_lmos_from_occupied(batch, &occupied_lmos, &mut virtual_lmos);
 
         // Update density matrix from rotated orthonormal LMOs with smooth damping
-        let mut new_density = AlignedMatrix::zeroed(norbs, norbs);
         construct_density_from_lmos(norbs, &occupied_lmos, &mut new_density);
-
         let alpha = 0.65;
-        for i in 0..norbs {
-            for j in 0..norbs {
-                let p_new = new_density.get(i, j);
-                let p_old = density.get(i, j);
-                density.set(i, j, (1.0 - alpha) * p_old + alpha * p_new);
-            }
+        let one_minus_alpha = 1.0 - alpha;
+        for (p_old, &p_new) in density.data.iter_mut().zip(new_density.data.iter()) {
+            *p_old = one_minus_alpha * (*p_old) + alpha * p_new;
         }
 
         if iteration > 1 && delta_e < options.energy_tol && max_grad < options.jacobi_tol {
@@ -329,18 +490,16 @@ pub fn run_mozyme_scf(
 
     // Evaluate diagonal LMO expectation energies: epsilon_k = <phi_k | F | phi_k>
     for lmo in &mut occupied_lmos {
-        let (f_ii, _, _) = crate::mozyme::locmin::evaluate_fock_elements(lmo, lmo, &fock);
-        lmo.energy = f_ii;
+        lmo.energy = evaluate_diagonal_fock(lmo, &fock);
     }
     for lmo in &mut virtual_lmos {
-        let (f_aa, _, _) = crate::mozyme::locmin::evaluate_fock_elements(lmo, lmo, &fock);
-        lmo.energy = f_aa;
+        lmo.energy = evaluate_diagonal_fock(lmo, &fock);
     }
 
     let mut all_lmos = occupied_lmos;
     all_lmos.extend(virtual_lmos);
 
-    MozymeResult {
+    Ok(MozymeResult {
         converged,
         iterations: iteration,
         electronic_energy_ev,
@@ -350,11 +509,12 @@ pub fn run_mozyme_scf(
         lmos: all_lmos,
         density,
         atomic_charges,
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::locmin::execute_jacobi_sweep;
     use super::*;
     use crate::parameters::pm6::Pm6Model;
     use std::time::Instant;
@@ -630,5 +790,36 @@ mod tests {
             "Heat of formation {:.5} kcal/mol differs from OpenMOPAC oracle -90.81821 kcal/mol",
             res.heat_of_formation_kcal
         );
+    }
+
+    #[test]
+    fn test_mozyme_charge_and_odd_electron_parity_guard() {
+        let model = Pm6Model;
+        // Neutral NH4 would have 9 valence electrons (odd) -> rejected; NH4+ (charge=1) has 8 (even) -> succeeds
+        let d = 0.60;
+        let z = vec![7, 1, 1, 1, 1];
+        let coords = vec![
+            [0.0, 0.0, 0.0],
+            [d, d, d],
+            [d, -d, -d],
+            [-d, d, -d],
+            [-d, -d, d],
+        ];
+        let batch = MolecularBatch::new_for_model(z, &coords, &model);
+
+        let err = run_mozyme_scf_checked(&batch, &model, None, &MozymeOptions::default())
+            .expect_err("Odd valence electron count must return parity error");
+        assert!(err.contains("even number"));
+
+        let opts_cation = MozymeOptions {
+            charge: 1,
+            max_iter: 100,
+            ..Default::default()
+        };
+        let res = run_mozyme_scf_checked(&batch, &model, None, &opts_cation)
+            .expect("Closed-shell NH4+ with charge=1 must run in MOZYME");
+        assert!(res.converged);
+        let q_sum: f64 = res.atomic_charges.iter().sum();
+        assert!((q_sum - 1.0).abs() < 1e-4);
     }
 }

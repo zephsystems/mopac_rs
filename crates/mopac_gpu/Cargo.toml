@@ -2,14 +2,21 @@
 name = "mopac_gpu"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
-description = "High-Performance Direct Vulkan GPU Compute Acceleration for MOPAC_RS"
-readme = "../../README.md"
+description = "Universal Slang AOT (Vulkan SPIR-V + CUDA PTX/NVRTC) GPU Compute Acceleration for MOPAC_RS"
+readme = "../../README_CRATES.md"
+
+[features]
+default = ["gpu-universal"]
+cuda = ["versorc-math/cuda"]
+vulkan = ["versorc-math/vulkan"]
+gpu-universal = ["cuda", "vulkan", "versorc-math/gpu-universal"]
 
 [dependencies]
 ash = "0.38"
-mopac_core = { path = "../mopac_core", version = "0.3.0" }
+mopac_core = { path = "../mopac_core", version = "0.2.1" }
+versorc-math = { version = "0.2.2", default-features = false }

@@ -7,13 +7,20 @@
 //! Licensed under the Apache License, Version 2.0 (the "License").
 
 use crate::constants::codata2018::EV_TO_KCAL_MOL;
+use crate::corrections::{DispersionModel, apply_noncovalent_energy_and_gradients};
 use crate::gradients::nuclear_gradients::{
-    GradientWorkspace, compute_cartesian_gradients_full, compute_cartesian_gradients_uhf,
-    compute_gradient_norms,
+    GradientWorkspace, compute_cartesian_gradients_uhf_with_environment,
+    compute_cartesian_gradients_with_environment, compute_gradient_norms,
 };
+use crate::hamiltonian::external_charges::ExternalCharge;
 use crate::parameters::ParameterModel;
-use crate::scf::scf_loop::{ScfResult, run_rhf_scf_adaptive_with_nddo_cosmo_and_charge};
-use crate::types::{MolecularBatch, ScfWorkspace};
+use crate::properties::apply_model_valence_corrections_and_gradients;
+use crate::scf::scf_loop::{
+    ScfOptions, ScfResult, run_rhf_scf_adaptive_with_options_and_callback,
+    run_rhf_scf_with_options_and_callback,
+};
+use crate::solvation::GbsaParams;
+use crate::types::{IterationControl, IterationProgress, MolecularBatch, ScfWorkspace};
 
 /// Configuration options for molecular geometry optimization.
 #[derive(Debug, Clone)]
@@ -37,6 +44,20 @@ pub struct OptimizationOptions {
     pub opt_mask: Option<Vec<bool>>,
     /// Optional COSMO implicit dielectric solvation parameters.
     pub cosmo: Option<crate::solvation::CosmoParams>,
+    /// Optional smooth radial ALPB / GB implicit solvation parameters.
+    pub gbsa: Option<GbsaParams>,
+    /// Optional empirical dispersion model (D3-BJ, PM6-DH+, PM7).
+    pub dispersion: Option<DispersionModel>,
+    /// Enable H4 hydrogen bonding correction.
+    pub h_bonds: bool,
+    /// Enable short-range H-H repulsion correction.
+    pub hh_repulsion: bool,
+    /// Optional classical QM/MM external point charges.
+    pub external_charges: Option<Vec<ExternalCharge>>,
+    /// Optional SP2 crossover orbital threshold (`--features versor`).
+    pub sp2_crossover_orbs: Option<usize>,
+    /// Optional SP2 block pruning tolerance (`--features versor`).
+    pub sp2_block_tol: Option<f64>,
     /// Net molecular charge for closed-shell RHF optimization (default: 0).
     pub charge: i32,
 }
@@ -53,6 +74,13 @@ impl Default for OptimizationOptions {
             use_nddo: false,
             opt_mask: None,
             cosmo: None,
+            gbsa: None,
+            dispersion: None,
+            h_bonds: false,
+            hh_repulsion: false,
+            external_charges: None,
+            sp2_crossover_orbs: None,
+            sp2_block_tol: None,
             charge: 0,
         }
     }
@@ -115,6 +143,93 @@ fn compute_effective_gradient_norms(
     }
 }
 
+fn build_lbfgs_scf_options(options: &OptimizationOptions, reuse_density: bool) -> ScfOptions {
+    let mut scf_opts = ScfOptions {
+        max_iter: 50,
+        energy_tol_ev: 1e-7,
+        density_tol: 1e-6,
+        use_nddo: options.use_nddo,
+        cosmo: options.cosmo,
+        gbsa: options.gbsa,
+        external_charges: options.external_charges.clone(),
+        charge: options.charge,
+        reuse_density,
+        ..Default::default()
+    };
+    if let Some(co) = options.sp2_crossover_orbs {
+        scf_opts.sp2_crossover_orbs = co;
+    }
+    if let Some(tol) = options.sp2_block_tol {
+        scf_opts.sp2_block_tol = tol;
+    }
+    scf_opts
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_rhf_lbfgs_point<F>(
+    batch: &mut MolecularBatch,
+    model: &dyn ParameterModel,
+    scf_ws: &mut ScfWorkspace,
+    grad_ws: &mut GradientWorkspace,
+    options: &OptimizationOptions,
+    reuse_density: bool,
+    gradients_3d: &mut [[f64; 3]],
+    mut callback: Option<&mut F>,
+) -> (ScfResult, f64, bool)
+where
+    F: FnMut(IterationProgress) -> IterationControl,
+{
+    let scf_opts = build_lbfgs_scf_options(options, reuse_density);
+    let (mut scf_res, mut cosmo_state, mut gbsa_state, mut aborted) =
+        run_rhf_scf_with_options_and_callback(
+            batch,
+            model,
+            scf_ws,
+            &scf_opts,
+            callback.as_deref_mut(),
+        );
+    if !aborted && !scf_res.converged {
+        let (ad_res, ad_cs, ad_gs, ad_aborted) = run_rhf_scf_adaptive_with_options_and_callback(
+            batch, model, scf_ws, &scf_opts, callback,
+        );
+        scf_res = ad_res;
+        cosmo_state = ad_cs;
+        gbsa_state = ad_gs;
+        aborted = ad_aborted;
+    }
+
+    compute_cartesian_gradients_with_environment(
+        batch,
+        model,
+        &scf_ws.density,
+        grad_ws,
+        gradients_3d,
+        options.use_nddo,
+        cosmo_state.as_ref(),
+        gbsa_state.as_ref(),
+        options.external_charges.as_deref(),
+    );
+    let non_cov_ev =
+        apply_noncovalent_energy_and_gradients(
+            batch,
+            options.dispersion,
+            options.h_bonds,
+            options.hh_repulsion,
+            gradients_3d,
+        ) + apply_model_valence_corrections_and_gradients(batch, model.name(), Some(gradients_3d));
+    if let Some(ref m) = options.opt_mask {
+        for (a, grad_row) in gradients_3d.iter_mut().enumerate() {
+            for (c, g) in grad_row.iter_mut().enumerate() {
+                if !m[3 * a + c] {
+                    *g = 0.0;
+                }
+            }
+        }
+    }
+    let total_energy_ev = scf_res.total_energy_ev + non_cov_ev;
+    (scf_res, total_energy_ev, aborted)
+}
+
 /// Run L-BFGS molecular geometry relaxation.
 ///
 /// Modifies `batch.x`, `batch.y`, `batch.z` in-place until forces drop below threshold.
@@ -125,8 +240,29 @@ pub fn optimize_geometry_lbfgs(
     grad_ws: &mut GradientWorkspace,
     options: &OptimizationOptions,
 ) -> OptimizationResult {
+    optimize_geometry_lbfgs_with_callback::<fn(IterationProgress) -> IterationControl>(
+        batch, model, scf_ws, grad_ws, options, None,
+    )
+    .0
+}
+
+/// Run L-BFGS molecular geometry relaxation with an optional per-cycle progress/abort callback.
+///
+/// Returns `(OptimizationResult, aborted)`.
+pub fn optimize_geometry_lbfgs_with_callback<F>(
+    batch: &mut MolecularBatch,
+    model: &dyn ParameterModel,
+    scf_ws: &mut ScfWorkspace,
+    grad_ws: &mut GradientWorkspace,
+    options: &OptimizationOptions,
+    mut callback: Option<&mut F>,
+) -> (OptimizationResult, bool)
+where
+    F: FnMut(IterationProgress) -> IterationControl,
+{
     let natoms = batch.natoms;
     let ncoords = natoms * 3;
+    let t_start = std::time::Instant::now();
 
     let mut current_coords = vec![0.0f64; ncoords];
     for i in 0..natoms {
@@ -137,60 +273,53 @@ pub fn optimize_geometry_lbfgs(
 
     // 1. Initial SCF evaluation
     scf_ws.reset();
-    let initial_scf = run_rhf_scf_adaptive_with_nddo_cosmo_and_charge(
+    let mut gradients_3d = vec![[0.0f64; 3]; natoms];
+    let (initial_scf, mut current_energy, mut aborted) = evaluate_rhf_lbfgs_point(
         batch,
         model,
         scf_ws,
-        50,
-        1e-7,
-        1e-6,
-        options.use_nddo,
-        options.cosmo,
-        options.charge,
-    );
-    let mut current_energy = initial_scf.total_energy_ev;
-    let initial_energy = current_energy;
-
-    let mut gradients_3d = vec![[0.0f64; 3]; natoms];
-    let initial_cosmo_state = options
-        .cosmo
-        .and_then(|p| crate::solvation::CosmoState::initialize(batch, model, p).ok());
-    compute_cartesian_gradients_full(
-        batch,
-        model,
-        &scf_ws.density,
         grad_ws,
+        options,
+        false,
         &mut gradients_3d,
-        options.use_nddo,
-        initial_cosmo_state.as_ref(),
+        callback.as_deref_mut(),
     );
-
-    // Apply optimization mask: zero out gradients on frozen degrees of freedom
-    if let Some(ref m) = options.opt_mask {
-        for a in 0..natoms {
-            for c in 0..3 {
-                if !m[3 * a + c] {
-                    gradients_3d[a][c] = 0.0;
-                }
-            }
-        }
-    }
+    let initial_energy = current_energy;
 
     let (mut rms_g, mut max_g) =
         compute_effective_gradient_norms(&gradients_3d, options.opt_mask.as_deref());
     let initial_rms_g = rms_g;
 
+    if aborted {
+        return (
+            OptimizationResult {
+                converged: false,
+                cycles: 0,
+                initial_energy_ev: initial_energy,
+                final_energy_ev: current_energy,
+                initial_grad_rms: initial_rms_g,
+                final_grad_rms: rms_g,
+                final_grad_max: max_g,
+                final_scf: initial_scf,
+            },
+            true,
+        );
+    }
+
     if rms_g < options.grad_rms_tol && max_g < options.grad_max_tol {
-        return OptimizationResult {
-            converged: true,
-            cycles: 0,
-            initial_energy_ev: initial_energy,
-            final_energy_ev: current_energy,
-            initial_grad_rms: initial_rms_g,
-            final_grad_rms: rms_g,
-            final_grad_max: max_g,
-            final_scf: initial_scf,
-        };
+        return (
+            OptimizationResult {
+                converged: true,
+                cycles: 0,
+                initial_energy_ev: initial_energy,
+                final_energy_ev: current_energy,
+                initial_grad_rms: initial_rms_g,
+                final_grad_rms: rms_g,
+                final_grad_max: max_g,
+                final_scf: initial_scf,
+            },
+            false,
+        );
     }
 
     let mut current_grad = vec![0.0f64; ncoords];
@@ -303,58 +432,24 @@ pub fn optimize_geometry_lbfgs(
             batch.z[i] = trial_coords[3 * i + 2];
         }
 
-        // 5. Evaluate SCF at trial point with warm-started density and fresh geometry integrals
+        // 5. Evaluate SCF + gradients at trial point with warm-started density
         scf_ws.reset_for_new_geometry(true);
-        let warm_opts = crate::scf::scf_loop::ScfOptions {
-            max_iter: 50,
-            energy_tol_ev: 1e-7,
-            density_tol: 1e-6,
-            use_nddo: options.use_nddo,
-            cosmo: options.cosmo,
-            charge: options.charge,
-            reuse_density: true,
-            ..Default::default()
-        };
-        let mut scf_res =
-            crate::scf::scf_loop::run_rhf_scf_with_options(batch, model, scf_ws, &warm_opts);
-        if !scf_res.converged {
-            scf_res = run_rhf_scf_adaptive_with_nddo_cosmo_and_charge(
-                batch,
-                model,
-                scf_ws,
-                50,
-                1e-7,
-                1e-6,
-                options.use_nddo,
-                options.cosmo,
-                options.charge,
-            );
-        }
-        let new_energy = scf_res.total_energy_ev;
-        last_scf = scf_res;
-
-        let iter_cosmo_state = options
-            .cosmo
-            .and_then(|p| crate::solvation::CosmoState::initialize(batch, model, p).ok());
-        compute_cartesian_gradients_full(
+        let (scf_res, new_energy, pt_aborted) = evaluate_rhf_lbfgs_point(
             batch,
             model,
-            &scf_ws.density,
+            scf_ws,
             grad_ws,
+            options,
+            true,
             &mut gradients_3d,
-            options.use_nddo,
-            iter_cosmo_state.as_ref(),
+            callback.as_deref_mut(),
         );
-
-        // Apply optimization mask to trial gradients
-        if let Some(ref m) = options.opt_mask {
-            for a in 0..natoms {
-                for c in 0..3 {
-                    if !m[3 * a + c] {
-                        gradients_3d[a][c] = 0.0;
-                    }
-                }
-            }
+        last_scf = scf_res;
+        if pt_aborted {
+            aborted = true;
+            current_coords.copy_from_slice(&trial_coords);
+            current_energy = new_energy;
+            break;
         }
 
         let (new_rms_g, new_max_g) =
@@ -367,6 +462,23 @@ pub fn optimize_geometry_lbfgs(
         }
 
         let delta_e = (new_energy - current_energy).abs();
+
+        if let Some(cb) = callback.as_deref_mut()
+            && cb(IterationProgress {
+                iteration: cycle,
+                total_energy_ev: new_energy,
+                delta_e_ev: delta_e,
+                residual: new_rms_g,
+                elapsed_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+            }) == IterationControl::Abort
+        {
+            aborted = true;
+            current_coords.copy_from_slice(&trial_coords);
+            current_energy = new_energy;
+            rms_g = new_rms_g;
+            max_g = new_max_g;
+            break;
+        }
 
         // 6. Check convergence
         if (new_rms_g < options.grad_rms_tol && new_max_g < options.grad_max_tol)
@@ -406,16 +518,19 @@ pub fn optimize_geometry_lbfgs(
         max_g = new_max_g;
     }
 
-    OptimizationResult {
-        converged,
-        cycles: cycles_done,
-        initial_energy_ev: initial_energy,
-        final_energy_ev: current_energy,
-        initial_grad_rms: initial_rms_g,
-        final_grad_rms: rms_g,
-        final_grad_max: max_g,
-        final_scf: last_scf,
-    }
+    (
+        OptimizationResult {
+            converged,
+            cycles: cycles_done,
+            initial_energy_ev: initial_energy,
+            final_energy_ev: current_energy,
+            initial_grad_rms: initial_rms_g,
+            final_grad_rms: rms_g,
+            final_grad_max: max_g,
+            final_scf: last_scf,
+        },
+        aborted,
+    )
 }
 
 /// Result of open-shell UHF molecular geometry optimization.
@@ -442,8 +557,30 @@ pub fn optimize_geometry_lbfgs_uhf(
     uhf_opts: &crate::scf::uhf_loop::UhfOptions,
     opt_opts: &OptimizationOptions,
 ) -> OptimizationUhfResult {
+    optimize_geometry_lbfgs_uhf_with_callback::<fn(IterationProgress) -> IterationControl>(
+        batch, model, uhf_ws, grad_ws, uhf_opts, opt_opts, None,
+    )
+    .0
+}
+
+/// Run L-BFGS open-shell UHF geometry relaxation with an optional per-cycle progress/abort callback.
+///
+/// Returns `(OptimizationUhfResult, aborted)`.
+pub fn optimize_geometry_lbfgs_uhf_with_callback<F>(
+    batch: &mut MolecularBatch,
+    model: &dyn ParameterModel,
+    uhf_ws: &mut crate::scf::uhf_loop::UhfWorkspace,
+    grad_ws: &mut GradientWorkspace,
+    uhf_opts: &crate::scf::uhf_loop::UhfOptions,
+    opt_opts: &OptimizationOptions,
+    mut callback: Option<&mut F>,
+) -> (OptimizationUhfResult, bool)
+where
+    F: FnMut(IterationProgress) -> IterationControl,
+{
     let natoms = batch.natoms;
     let ncoords = natoms * 3;
+    let t_start = std::time::Instant::now();
 
     let mut current_coords = vec![0.0f64; ncoords];
     for i in 0..natoms {
@@ -453,13 +590,16 @@ pub fn optimize_geometry_lbfgs_uhf(
     }
 
     // 1. Initial UHF evaluation
-    let initial_uhf =
-        crate::scf::uhf_loop::run_uhf_scf_with_options(batch, model, uhf_ws, uhf_opts);
-    let mut current_energy = initial_uhf.total_energy_ev;
-    let initial_energy = current_energy;
-
+    let (initial_uhf, mut aborted) = crate::scf::uhf_loop::run_uhf_scf_with_options_and_callback(
+        batch,
+        model,
+        uhf_ws,
+        uhf_opts,
+        opt_opts.external_charges.as_deref(),
+        callback.as_deref_mut(),
+    );
     let mut gradients_3d = vec![[0.0f64; 3]; natoms];
-    compute_cartesian_gradients_uhf(
+    compute_cartesian_gradients_uhf_with_environment(
         batch,
         model,
         &uhf_ws.density_a,
@@ -467,7 +607,21 @@ pub fn optimize_geometry_lbfgs_uhf(
         grad_ws,
         &mut gradients_3d,
         opt_opts.use_nddo,
+        opt_opts.external_charges.as_deref(),
     );
+    let non_cov_ev = apply_noncovalent_energy_and_gradients(
+        batch,
+        opt_opts.dispersion,
+        opt_opts.h_bonds,
+        opt_opts.hh_repulsion,
+        &mut gradients_3d,
+    ) + apply_model_valence_corrections_and_gradients(
+        batch,
+        model.name(),
+        Some(&mut gradients_3d),
+    );
+    let mut current_energy = initial_uhf.total_energy_ev + non_cov_ev;
+    let initial_energy = current_energy;
 
     // Apply optimization mask: zero out gradients on frozen degrees of freedom
     if let Some(ref m) = opt_opts.opt_mask {
@@ -484,17 +638,36 @@ pub fn optimize_geometry_lbfgs_uhf(
         compute_effective_gradient_norms(&gradients_3d, opt_opts.opt_mask.as_deref());
     let initial_rms_g = rms_g;
 
+    if aborted {
+        return (
+            OptimizationUhfResult {
+                converged: false,
+                cycles: 0,
+                initial_energy_ev: initial_energy,
+                final_energy_ev: current_energy,
+                initial_grad_rms: initial_rms_g,
+                final_grad_rms: rms_g,
+                final_grad_max: max_g,
+                final_uhf: initial_uhf,
+            },
+            true,
+        );
+    }
+
     if rms_g < opt_opts.grad_rms_tol && max_g < opt_opts.grad_max_tol {
-        return OptimizationUhfResult {
-            converged: true,
-            cycles: 0,
-            initial_energy_ev: initial_energy,
-            final_energy_ev: current_energy,
-            initial_grad_rms: initial_rms_g,
-            final_grad_rms: rms_g,
-            final_grad_max: max_g,
-            final_uhf: initial_uhf,
-        };
+        return (
+            OptimizationUhfResult {
+                converged: true,
+                cycles: 0,
+                initial_energy_ev: initial_energy,
+                final_energy_ev: current_energy,
+                initial_grad_rms: initial_rms_g,
+                final_grad_rms: rms_g,
+                final_grad_max: max_g,
+                final_uhf: initial_uhf,
+            },
+            false,
+        );
     }
 
     let mut current_grad = vec![0.0f64; ncoords];
@@ -606,12 +779,22 @@ pub fn optimize_geometry_lbfgs_uhf(
             reuse_density: true,
             ..*uhf_opts
         };
-        let uhf_res =
-            crate::scf::uhf_loop::run_uhf_scf_with_options(batch, model, uhf_ws, &warm_uhf_opts);
-        let new_energy = uhf_res.total_energy_ev;
+        let (uhf_res, pt_aborted) = crate::scf::uhf_loop::run_uhf_scf_with_options_and_callback(
+            batch,
+            model,
+            uhf_ws,
+            &warm_uhf_opts,
+            opt_opts.external_charges.as_deref(),
+            callback.as_deref_mut(),
+        );
         last_uhf = uhf_res;
+        if pt_aborted {
+            aborted = true;
+            current_energy = last_uhf.total_energy_ev;
+            break;
+        }
 
-        compute_cartesian_gradients_uhf(
+        compute_cartesian_gradients_uhf_with_environment(
             batch,
             model,
             &uhf_ws.density_a,
@@ -619,7 +802,20 @@ pub fn optimize_geometry_lbfgs_uhf(
             grad_ws,
             &mut gradients_3d,
             opt_opts.use_nddo,
+            opt_opts.external_charges.as_deref(),
         );
+        let non_cov_ev = apply_noncovalent_energy_and_gradients(
+            batch,
+            opt_opts.dispersion,
+            opt_opts.h_bonds,
+            opt_opts.hh_repulsion,
+            &mut gradients_3d,
+        ) + apply_model_valence_corrections_and_gradients(
+            batch,
+            model.name(),
+            Some(&mut gradients_3d),
+        );
+        let new_energy = last_uhf.total_energy_ev + non_cov_ev;
 
         // Apply optimization mask to trial gradients
         if let Some(ref m) = opt_opts.opt_mask {
@@ -643,6 +839,22 @@ pub fn optimize_geometry_lbfgs_uhf(
         }
 
         let delta_e = (new_energy - current_energy).abs();
+
+        if let Some(cb) = callback.as_deref_mut()
+            && cb(IterationProgress {
+                iteration: cycle,
+                total_energy_ev: new_energy,
+                delta_e_ev: delta_e,
+                residual: new_rms_g,
+                elapsed_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+            }) == IterationControl::Abort
+        {
+            aborted = true;
+            current_energy = new_energy;
+            rms_g = new_rms_g;
+            max_g = new_max_g;
+            break;
+        }
 
         // 6. Check convergence
         if (new_rms_g < opt_opts.grad_rms_tol && new_max_g < opt_opts.grad_max_tol)
@@ -682,16 +894,19 @@ pub fn optimize_geometry_lbfgs_uhf(
         max_g = new_max_g;
     }
 
-    OptimizationUhfResult {
-        converged,
-        cycles: cycles_done,
-        initial_energy_ev: initial_energy,
-        final_energy_ev: current_energy,
-        initial_grad_rms: initial_rms_g,
-        final_grad_rms: rms_g,
-        final_grad_max: max_g,
-        final_uhf: last_uhf,
-    }
+    (
+        OptimizationUhfResult {
+            converged,
+            cycles: cycles_done,
+            initial_energy_ev: initial_energy,
+            final_energy_ev: current_energy,
+            initial_grad_rms: initial_rms_g,
+            final_grad_rms: rms_g,
+            final_grad_max: max_g,
+            final_uhf: last_uhf,
+        },
+        aborted,
+    )
 }
 
 #[cfg(test)]
@@ -723,7 +938,7 @@ mod tests {
                 epsilon: 78.4,
                 rsolv: 1.30005,
             }),
-            charge: 0,
+            ..Default::default()
         };
 
         let res = optimize_geometry_lbfgs(&mut batch, &model, &mut scf_ws, &mut grad_ws, &options);
@@ -776,7 +991,7 @@ mod tests {
             use_nddo: false,
             opt_mask: None,
             cosmo: None,
-            charge: 0,
+            ..Default::default()
         };
 
         let res = optimize_geometry_lbfgs_uhf(

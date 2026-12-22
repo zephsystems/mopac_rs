@@ -83,7 +83,10 @@ fn run_pm7_oracle(
     let mop_file = tmp_dir.join(format!("{}.mop", test_id));
     let out_file = tmp_dir.join(format!("{}.out", test_id));
 
-    let mut deck = format!("PM7 1SCF XYZ DISP\nOrganic benchmark: {}\n\n", test_id);
+    let mut deck = format!(
+        "PM7 1SCF XYZ DISP PRECISE SCFCRT=1.D-10\nOrganic benchmark: {}\n\n",
+        test_id
+    );
     for (i, &z) in atomic_numbers.iter().enumerate() {
         let sym = symbol_for_z(z);
         deck.push_str(&format!(
@@ -392,4 +395,95 @@ fn test_zinc_complex_parity() {
         "Analytical gradients must satisfy translational invariance: {:?}",
         sum_g
     );
+}
+
+// S66 hydrogen-bonded geometries (DiLabio et al., PCCP 2013).
+#[test]
+fn s66_correction_gradients() {
+    use mopac_core::corrections::{
+        DispersionModel::*, compute_dispersion_energy as energy,
+        compute_dispersion_energy_and_gradients as evaluate,
+    };
+    for xyz in [
+        include_str!("s66/WaterWater.xyz"),
+        include_str!("s66/UracilUracilBP.xyz"),
+        include_str!("s66/PeptidePeptide.xyz"),
+    ] {
+        let mut mol = mopac_core::geometry::parse_xyz(xyz).unwrap();
+        // Move off the planar NR3 torsion branch before taking symmetric differences.
+        if mol.atoms.len() > 6 {
+            for (i, a) in mol.atoms.iter_mut().enumerate() {
+                a.coords[2] += 0.01 * (i as f64).sin();
+            }
+        }
+        let mut b = MolecularBatch::new(mol.atomic_numbers(), &mol.coordinates());
+        for model in [Pm7, D3Zero, D3Bj] {
+            let mut g = vec![[0.; 3]; b.natoms];
+            let e = evaluate(&b, model, &mut g);
+            assert!((e - energy(&b, model)).abs() < 1e-12);
+            for (i, row) in g.iter().enumerate() {
+                for (axis, &analytic) in row.iter().enumerate() {
+                    let h = if model == Pm7 { 1e-5 } else { 1e-4 };
+                    let mut numeric = 0.;
+                    for (step, w) in [
+                        (-3., -1.),
+                        (-2., 9.),
+                        (-1., -45.),
+                        (1., 45.),
+                        (2., -9.),
+                        (3., 1.),
+                    ] {
+                        let x = mol.atoms[i].coords[axis];
+                        [&mut b.x, &mut b.y, &mut b.z][axis][i] = x + step * h;
+                        numeric += w * energy(&b, model);
+                        [&mut b.x, &mut b.y, &mut b.z][axis][i] = x;
+                    }
+                    numeric /= 60. * h;
+                    assert!(
+                        (numeric - analytic).abs() < if model == Pm7 { 1e-7 } else { 1e-8 },
+                        "{model:?} {i} {axis}: {numeric} vs {analytic}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn s66_pm7_dimer_parity() {
+    use mopac_core::corrections::{DispersionModel, compute_dispersion_energy};
+    for (name, xyz) in [
+        ("WaterWater", include_str!("s66/WaterWater.xyz")),
+        ("UracilUracilBP", include_str!("s66/UracilUracilBP.xyz")),
+    ] {
+        let mol = mopac_core::geometry::parse_xyz(xyz).unwrap();
+        let coords = mol.coordinates();
+        let z = mol.atomic_numbers();
+        let n = z.len() / 2;
+        let mut difference = 0.;
+        for (part, range, sign) in [("AB", 0..2 * n, 1.), ("A", 0..n, -1.), ("B", n..2 * n, -1.)] {
+            let b = MolecularBatch::new(z[range.clone()].to_vec(), &coords[range.clone()]);
+            let Some(oracle) =
+                run_pm7_oracle(&format!("{name}_{part}"), &b.atomic_numbers, &coords[range])
+            else {
+                return;
+            };
+            let mut ws = ScfWorkspace::allocate(b.norbs);
+            let res = mopac_core::scf::scf_loop::run_rhf_scf_adaptive_with_nddo_cosmo_and_charge(
+                &b, &Pm7Model, &mut ws, 200, 1e-9, 1e-8, true, None, 0,
+            );
+            assert!(res.converged);
+            let (_, hof) = compute_heat_of_formation(
+                res.total_energy_ev,
+                &b.atomic_numbers,
+                &Pm7Model,
+                compute_dispersion_energy(&b, DispersionModel::Pm7),
+            );
+            difference += sign * (hof - oracle.heat_of_formation_kcal);
+        }
+        assert!(
+            difference.abs() < 1e-4,
+            "{name} interaction error: {difference}"
+        );
+    }
 }

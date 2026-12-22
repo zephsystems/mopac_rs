@@ -6,6 +6,11 @@
 
 use ash::vk;
 use std::ffi::CStr;
+use std::sync::Mutex;
+
+/// Serializes Vulkan loader/instance/device creation and teardown across threads
+/// and keeps `ash::Entry` loaded so ICD trampolines are never unloaded mid-flight.
+static VK_LIFECYCLE_LOCK: Mutex<Option<ash::Entry>> = Mutex::new(None);
 
 /// Error conditions during Vulkan operations.
 #[derive(Debug)]
@@ -52,8 +57,8 @@ pub enum GpuMemoryArchitecture {
     /// Dedicated device-local VRAM or HBM with PCIe Resizable BAR (ReBAR / SAM).
     /// CPU can directly write to or map device-local memory without staging.
     DiscreteReBar,
-    /// Unified / Heterogeneous shared memory architecture (e.g. NVIDIA Grace Hopper GH200,
-    /// AMD Instinct MI300A, Apple Silicon M-series, or integrated APUs).
+    /// Unified / Heterogeneous shared memory architecture (e.g. unified HPC superchips,
+    /// integrated APUs, or unified-memory SoCs).
     UnifiedMemory,
 }
 
@@ -104,9 +109,17 @@ pub struct VulkanContext {
 impl VulkanContext {
     /// Initialize a new Vulkan compute context.
     ///
-    /// Automatically prefers discrete GPUs (e.g. NVIDIA/AMD dedicated GPUs) over integrated graphics.
+    /// Automatically prefers discrete GPUs over integrated graphics.
     pub fn new() -> Result<Self, VulkanError> {
-        let entry = unsafe { ash::Entry::load()? };
+        let mut lifecycle = VK_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = match lifecycle.as_ref() {
+            Some(cached) => cached.clone(),
+            None => {
+                let loaded = unsafe { ash::Entry::load()? };
+                *lifecycle = Some(loaded.clone());
+                loaded
+            }
+        };
 
         let app_name = c"mopac_rs";
         let engine_name = c"mopac_compute";
@@ -118,7 +131,21 @@ impl VulkanContext {
             .engine_version(vk::make_api_version(0, 1, 0, 0))
             .api_version(vk::API_VERSION_1_3);
 
-        let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        let port_enum = c"VK_KHR_portability_enumeration";
+        let has_portability = unsafe { entry.enumerate_instance_extension_properties(None) }
+            .map(|exts| {
+                exts.iter().any(|ext| {
+                    (unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) }) == port_enum
+                })
+            })
+            .unwrap_or(false);
+        let inst_ext_ptrs = [port_enum.as_ptr()];
+        let mut create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        if has_portability {
+            create_info = create_info
+                .flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR)
+                .enabled_extension_names(&inst_ext_ptrs);
+        }
         let instance = unsafe { entry.create_instance(&create_info, None)? };
 
         let physical_devices = unsafe { instance.enumerate_physical_devices()? };
@@ -236,10 +263,23 @@ impl VulkanContext {
             .queue_family_index(qf_index)
             .queue_priorities(&priorities);
 
+        let port_subset = c"VK_KHR_portability_subset";
+        let has_portability_subset =
+            unsafe { instance.enumerate_device_extension_properties(pdev) }
+                .map(|exts| {
+                    exts.iter().any(|ext| {
+                        (unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) }) == port_subset
+                    })
+                })
+                .unwrap_or(false);
+        let dev_ext_ptrs = [port_subset.as_ptr()];
         let req_features = vk::PhysicalDeviceFeatures::default().shader_float64(supports_float64);
-        let dev_create_info = vk::DeviceCreateInfo::default()
+        let mut dev_create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&queue_info))
             .enabled_features(&req_features);
+        if has_portability_subset {
+            dev_create_info = dev_create_info.enabled_extension_names(&dev_ext_ptrs);
+        }
 
         let device = unsafe { instance.create_device(pdev, &dev_create_info, None)? };
         let compute_queue = unsafe { device.get_device_queue(qf_index, 0) };
@@ -363,6 +403,7 @@ impl VulkanContext {
 
 impl Drop for VulkanContext {
     fn drop(&mut self) {
+        let _lifecycle = VK_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_command_pool(self.command_pool, None);

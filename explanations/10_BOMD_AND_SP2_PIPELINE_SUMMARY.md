@@ -30,9 +30,9 @@ Progresión completa verificada sobre 2,000 pasos ($\Delta t = 0.5\text{ fs}$, `
 | **Fase 1 (`ml-guess`)** | `LocalNeural` (`r<4.5 Å`) | COSMO reg. | 6-pt FD (`1e-4`) | `7.50–11.65` *(frío `26→11.65`)* | *(piloto 40 pasos)* | *(auditoría negativa en BOMD)* | — |
 | **Fase 2 (`ALPB + sub3`)** | `Subspace(3)` | **ALPB True-SoA** (`0.87 ms`) | 6-pt FD (`1e-4`) | **`3.087`** (`6,189`) | `~85` | **`84.7–91.1`** | **`95.94 MB`** |
 | **Fase 3 (`+ Cl3Rotor dcart`)** | `Subspace(3)` | **ALPB True-SoA** (`0.95 ms`) | **`Cl3Rotor` Lie + 2-pt** (`5.00 ms`) | **`3.087`** (`6,189`) | **`62.35`** | **`74.78` med** (`66.95` mín, `76.51` media) | **`98.51 MB`** |
-| **Rival SOTA (`xtb v6.8.0`)** | SCC (`acc=2.0`) | ALPB water | Analítico (Intel MKL) | — | — | `87.59` | `106.70 MB` |
+| **Rival SOTA (`xtb v6.8.0`)** | SCC (`acc=2.0`) | ALPB water | Analítico (BLAS) | — | — | `87.59` | `106.70 MB` |
 
-> **Nota de transparencia térmica (Fase 3, 2,000 pasos):** En la corrida continua de 1.0 ps inmediata tras compilar `release`, 166/500 bloques corrieron sin limitación térmica PL1 (`66.95 ms` mín., `74.78 ms` mediana, `76.51 ms` media — `1.17×–1.40×` más rápido que `xtb v6.8.0` con MKL y `2.95×–3.54×` sobre `baseline_v2`), mientras que 334/500 bloques sufrieron throttling térmico de laptop (`wall total = 680.54 s`, mediana global `471.26 ms/step`).
+> **Nota de transparencia térmica (Fase 3, 2,000 pasos):** En la corrida continua de 1.0 ps inmediata tras compilar `release`, 166/500 bloques corrieron sin limitación térmica PL1 (`66.95 ms` mín., `74.78 ms` mediana, `76.51 ms` media — `1.17×–1.40×` más rápido que `xtb v6.8.0` y `2.95×–3.54×` sobre `baseline_v2`), mientras que 334/500 bloques sufrieron throttling térmico de laptop (`wall total = 680.54 s`, mediana global `471.26 ms/step`).
 
 #### Desglose estacionario Fase 3 (`62.35 ms/step`, 20 reps) y Compuerta Dura de Gradientes Frame 0:
 - **Fases internas:** `SCF (3.09 × 14.314 ms/iter) = 44.23 ms (70.9%)`, `Pairs + H_core = 7.82 ms (12.5%)`, **`Cl3Rotor dcart = 5.00 ms (8.0%)`** (`5.44×` vs `27.24 ms` en 6-pt), `D3-BJ + H4 + H-H = 4.35 ms (7.0%)`, **`ALPB True-SoA (init 0.43 + grad 0.52) = 0.95 ms (1.5%)`**.

@@ -19,7 +19,9 @@ pub use bonds::{BondOrderResult, compute_bond_orders};
 pub use dipole::{DipoleResult, E_ANGSTROM_TO_DEBYE, compute_dipole_moment};
 pub use esp::{EspOptions, EspResult, bondi_vdw_radius_angstrom, compute_esp_charges};
 pub use heat::{
-    compute_c_triple_bond_c_correction, compute_heat_of_formation, compute_nsp2_correction,
+    apply_model_valence_corrections_and_gradients, compute_c_triple_bond_c_correction,
+    compute_c_triple_bond_c_correction_and_gradients, compute_heat_of_formation,
+    compute_nsp2_correction, compute_nsp2_correction_and_gradients,
     get_isolated_atom_energy_and_heat,
 };
 pub use mulliken::{MullikenResult, compute_mulliken_population};

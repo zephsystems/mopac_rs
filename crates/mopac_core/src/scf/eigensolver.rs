@@ -6,7 +6,6 @@
 //! for tiny matrices ($N \le 12$).
 
 use crate::types::{AlignedMatrix, AlignedVec64};
-use faer::Par;
 use faer::diag::DiagMut;
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
@@ -29,7 +28,7 @@ fn diagonalize_faer_self_adjoint(
     eigenvalues: &mut [f64],
     eigenvectors: &mut AlignedMatrix<f64>,
 ) -> Result<(), ()> {
-    let par = if n >= 48 { Par::rayon(0) } else { Par::Seq };
+    let par = crate::threading::faer_par(n, 48);
     let a_ref = MatRef::from_column_major_slice_with_stride(&a.data[..], n, n, a.cols).transpose();
     // Pass column-major U buffer (`work`) as preferred by faer EVD for maximum SIMD throughput.
     for col in 0..n {
@@ -41,15 +40,23 @@ fn diagonalize_faer_self_adjoint(
     let s_mut = DiagMut::from_slice_mut(&mut eigenvalues[..n]);
 
     let req = self_adjoint_evd_scratch::<f64>(n, ComputeEigenvectors::Yes, par, Default::default());
+    let run_evd = |buf: &mut MemBuffer, u: MatMut<'_, f64>, s: DiagMut<'_, f64>| {
+        let stack = MemStack::new(buf);
+        self_adjoint_evd(a_ref, s, Some(u), par, stack, Default::default()).map_err(|_| ())
+    };
     let res = FAER_EVD_SCRATCH.with(|cell| {
-        let mut entry = cell.borrow_mut();
-        if entry.1 < req.size_bytes() || entry.2 < req.align_bytes() {
-            entry.0 = MemBuffer::new(req);
-            entry.1 = req.size_bytes();
-            entry.2 = req.align_bytes();
+        if let Ok(mut entry) = cell.try_borrow_mut() {
+            if entry.1 < req.size_bytes() || entry.2 < req.align_bytes() {
+                entry.0 = MemBuffer::new(req);
+                entry.1 = req.size_bytes();
+                entry.2 = req.align_bytes();
+            }
+            run_evd(&mut entry.0, u_col, s_mut)
+        } else {
+            // Guard against re-entrant borrows if Rayon work-stealing enters EVD from another task.
+            let mut local_buf = MemBuffer::new(req);
+            run_evd(&mut local_buf, u_col, s_mut)
         }
-        let stack = MemStack::new(&mut entry.0);
-        self_adjoint_evd(a_ref, s_mut, Some(u_col), par, stack, Default::default()).map_err(|_| ())
     });
 
     if res.is_ok() {

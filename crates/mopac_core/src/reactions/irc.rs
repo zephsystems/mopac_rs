@@ -124,6 +124,12 @@ pub struct IrcWorkspace {
     pub gradients_3d: Vec<[f64; 3]>,
     /// Mass-weighted gradient in kcal / (mol · Å · amu^(1/2)), length $3N$
     pub grad_q: Vec<f64>,
+    /// Tangential projection of mass-weighted gradient on hypersphere, length $3N$
+    pub g_tan: Vec<f64>,
+    /// Previous tangential gradient for Barzilai-Borwein step sizing, length $3N$
+    pub prev_g_tan: Vec<f64>,
+    /// Trial geometry buffer for hypersphere backtracking, length $3N$
+    pub q_try: Vec<f64>,
     /// Unit descent/tangent direction $p_k$, length $3N$
     pub tangent: Vec<f64>,
     /// Mass-weighted transition state vector $v_q$, length $3N$
@@ -166,6 +172,9 @@ impl IrcWorkspace {
             q_prev: vec![0.0; n3],
             gradients_3d: vec![[0.0; 3]; natoms],
             grad_q: vec![0.0; n3],
+            g_tan: vec![0.0; n3],
+            prev_g_tan: vec![0.0; n3],
+            q_try: vec![0.0; n3],
             tangent: vec![0.0; n3],
             ts_vector: vec![0.0; n3],
             masses,
@@ -375,6 +384,30 @@ pub fn trace_intrinsic_reaction_coordinate(
     }
 }
 
+/// Compute Cartesian gradients for current `batch` & converged `scf_ws.density`
+/// and convert to mass-weighted gradient RMS metrics without heap allocations.
+fn evaluate_irc_gradients_and_heat(
+    energy_ev: f64,
+    batch: &mut MolecularBatch,
+    model: &dyn ParameterModel,
+    scf_ws: &ScfWorkspace,
+    grad_ws: &mut GradientWorkspace,
+    irc_ws: &mut IrcWorkspace,
+    use_nddo: bool,
+) -> (f64, f64, f64, f64) {
+    let heat_kcal = compute_heat_of_formation(energy_ev, &batch.atomic_numbers, model, 0.0).1;
+    compute_cartesian_gradients_with_options(
+        batch,
+        model,
+        &scf_ws.density,
+        grad_ws,
+        &mut irc_ws.gradients_3d,
+        use_nddo,
+    );
+    let (rms_cart, rms_mw) = irc_ws.compute_mass_weighted_gradients(batch.natoms);
+    (energy_ev, heat_kcal, rms_cart, rms_mw)
+}
+
 /// Trace a single direction along the IRC path.
 fn trace_single_branch(
     batch: &mut MolecularBatch,
@@ -402,6 +435,7 @@ fn trace_single_branch(
     let mut path_points = Vec::new();
     let mut s = 0.0;
     let mut branch_converged = false;
+    scf_ws.reset();
     let mut last_energy_kcal = compute_heat_of_formation(
         run_rhf_scf_adaptive_with_nddo(batch, model, scf_ws, 50, 1e-7, 1e-6, options.use_nddo)
             .total_energy_ev,
@@ -413,94 +447,159 @@ fn trace_single_branch(
 
     for _step_idx in 0..options.max_points {
         // Compute predictor pivot point: q^* = q_k + 0.5 * ds * p_k
+        // and initial point on hypersphere: q^(0) = q_k + ds * p_k
         for i in 0..n3 {
             irc_ws.q_pivot[i] = irc_ws.q[i] + half_ds * irc_ws.tangent[i];
-            // Initial guess on hypersphere: q^(0) = q_k + ds * p_k
             irc_ws.q_cand[i] = irc_ws.q[i] + ds * irc_ws.tangent[i];
         }
 
-        // González-Schlegel constrained corrector iterations on hypersphere of radius half_ds centered at q_pivot
+        irc_ws.mass_weighted_to_cartesian(&irc_ws.q_cand, batch);
+        scf_ws.reset();
+        let scf_init =
+            run_rhf_scf_adaptive_with_nddo(batch, model, scf_ws, 50, 1e-7, 1e-6, options.use_nddo);
+        let (
+            mut current_energy_ev,
+            mut current_heat_kcal,
+            mut current_rms_cart,
+            mut current_rms_mw,
+        ) = evaluate_irc_gradients_and_heat(
+            scf_init.total_energy_ev,
+            batch,
+            model,
+            scf_ws,
+            grad_ws,
+            irc_ws,
+            options.use_nddo,
+        );
+
+        // González-Schlegel constrained corrector on hypersphere ||q - q_pivot|| = half_ds
+        // solved via Barzilai-Borwein projected geodesic steps + energy-monotone backtracking.
+        // Unlike raw fixed-point `0.5 * (q + (q* - R*g/||g||))`, this cannot enter period-2/chaotic
+        // limit cycles across stiff orthogonal valleys or near minima where ||g|| shrinks.
         let mut _corrector_converged = false;
-        let mut current_energy_ev = 0.0;
-        let mut current_heat_kcal = 0.0;
-        let mut current_rms_cart = 0.0;
-        let mut current_rms_mw = 0.0;
+        let mut has_prev_step = false;
 
         for _iter in 0..options.corrector_max_iter {
-            // Unpack candidate q_cand to batch Cartesian
-            irc_ws.mass_weighted_to_cartesian(&irc_ws.q_cand, batch);
-
-            // SCF evaluation
-            scf_ws.reset();
-            let scf_res = run_rhf_scf_adaptive_with_nddo(
-                batch,
-                model,
-                scf_ws,
-                50,
-                1e-7,
-                1e-6,
-                options.use_nddo,
-            );
-            current_energy_ev = scf_res.total_energy_ev;
-            current_heat_kcal =
-                compute_heat_of_formation(current_energy_ev, &batch.atomic_numbers, model, 0.0).1;
-
-            // Gradients
-            compute_cartesian_gradients_with_options(
-                batch,
-                model,
-                &scf_ws.density,
-                grad_ws,
-                &mut irc_ws.gradients_3d,
-                options.use_nddo,
-            );
-            let (rms_cart, rms_mw) = irc_ws.compute_mass_weighted_gradients(natoms);
-            current_rms_cart = rms_cart;
-            current_rms_mw = rms_mw;
-
-            // Compute norm of mass-weighted gradient
             let mut g_norm_sq = 0.0;
-            for &g in irc_ws.grad_q.iter().take(n3) {
-                g_norm_sq += g * g;
+            let mut r_norm_sq = 0.0;
+            let mut g_dot_r = 0.0;
+            for i in 0..n3 {
+                let r_i = irc_ws.q_cand[i] - irc_ws.q_pivot[i];
+                irc_ws.q_next[i] = r_i;
+                r_norm_sq += r_i * r_i;
+                let g_i = irc_ws.grad_q[i];
+                g_norm_sq += g_i * g_i;
+                g_dot_r += g_i * r_i;
             }
+            let r_norm = r_norm_sq.sqrt().max(1e-15);
+            let inv_r = 1.0 / r_norm;
+            let g_dot_rhat = g_dot_r * inv_r;
             let g_norm = g_norm_sq.sqrt();
 
             if g_norm < 1e-12 {
-                // Stationary point encountered
-                for i in 0..n3 {
-                    irc_ws.q_next[i] = irc_ws.q_cand[i];
-                }
                 _corrector_converged = true;
                 break;
             }
 
-            // Next point on hypersphere: target = q_pivot - half_ds * (g_q / ||g_q||)
-            let scale = half_ds / g_norm;
-            let mut diff_sq = 0.0;
+            let mut gt_norm_sq = 0.0;
             for i in 0..n3 {
-                let target = irc_ws.q_pivot[i] - scale * irc_ws.grad_q[i];
-                let d = target - irc_ws.q_cand[i];
-                diff_sq += d * d;
-                // Damped combination
-                irc_ws.q_next[i] = 0.5 * (irc_ws.q_cand[i] + target);
+                let gt_i = irc_ws.grad_q[i] - g_dot_rhat * (irc_ws.q_next[i] * inv_r);
+                irc_ws.g_tan[i] = gt_i;
+                gt_norm_sq += gt_i * gt_i;
             }
+            let gt_norm = gt_norm_sq.sqrt();
 
-            // Reproject q_next onto hypersphere of radius half_ds centered at q_pivot
-            let mut rad_sq = 0.0;
-            for i in 0..n3 {
-                let dr = irc_ws.q_next[i] - irc_ws.q_pivot[i];
-                rad_sq += dr * dr;
-            }
-            let rad = rad_sq.sqrt().max(1e-15);
-            let rad_scale = half_ds / rad;
-            for i in 0..n3 {
-                irc_ws.q_cand[i] =
-                    irc_ws.q_pivot[i] + rad_scale * (irc_ws.q_next[i] - irc_ws.q_pivot[i]);
-            }
-
-            let disp_change = diff_sq.sqrt();
-            if disp_change < options.corrector_tol {
+            if gt_norm < 1e-12
+                || (g_dot_rhat <= 0.0 && half_ds * (gt_norm / g_norm) < options.corrector_tol)
+            {
                 _corrector_converged = true;
+                break;
+            }
+
+            let max_step = 0.25 * half_ds / gt_norm.max(1e-12);
+            let mut step_scale = if has_prev_step {
+                let mut sy = 0.0;
+                let mut yy = 0.0;
+                let mut ss = 0.0;
+                for i in 0..n3 {
+                    let ds_i = irc_ws.q_cand[i] - irc_ws.q_prev[i];
+                    let dy_i = irc_ws.g_tan[i] - irc_ws.prev_g_tan[i];
+                    sy += ds_i * dy_i;
+                    yy += dy_i * dy_i;
+                    ss += ds_i * ds_i;
+                }
+                if sy > 1e-12 {
+                    let bb = if _iter % 2 == 0 && yy > 1e-24 {
+                        sy / yy
+                    } else {
+                        ss / sy
+                    };
+                    bb.clamp(1e-6, max_step)
+                } else {
+                    max_step
+                }
+            } else {
+                (half_ds / g_norm.max(1.0)).min(0.5 * half_ds / gt_norm.max(1e-12))
+            };
+
+            let mut accepted = false;
+            let mut disp = 0.0;
+            for _bt in 0..8 {
+                let mut rad_sq = 0.0;
+                for i in 0..n3 {
+                    let dr = irc_ws.q_next[i] - step_scale * irc_ws.g_tan[i];
+                    irc_ws.q_try[i] = dr;
+                    rad_sq += dr * dr;
+                }
+                let rad_scale = half_ds / rad_sq.sqrt().max(1e-15);
+                let mut disp_sq = 0.0;
+                for i in 0..n3 {
+                    let q_t = irc_ws.q_pivot[i] + rad_scale * irc_ws.q_try[i];
+                    irc_ws.q_try[i] = q_t;
+                    let d = q_t - irc_ws.q_cand[i];
+                    disp_sq += d * d;
+                }
+                disp = disp_sq.sqrt();
+
+                irc_ws.mass_weighted_to_cartesian(&irc_ws.q_try, batch);
+                scf_ws.reset();
+                let scf_try = run_rhf_scf_adaptive_with_nddo(
+                    batch,
+                    model,
+                    scf_ws,
+                    50,
+                    1e-7,
+                    1e-6,
+                    options.use_nddo,
+                );
+                if scf_try.total_energy_ev <= current_energy_ev + 1e-8
+                    || disp < options.corrector_tol
+                {
+                    irc_ws.q_prev.copy_from_slice(&irc_ws.q_cand);
+                    irc_ws.prev_g_tan.copy_from_slice(&irc_ws.g_tan);
+                    irc_ws.q_cand.copy_from_slice(&irc_ws.q_try);
+                    has_prev_step = true;
+                    let (ev, hk, rc, rm) = evaluate_irc_gradients_and_heat(
+                        scf_try.total_energy_ev,
+                        batch,
+                        model,
+                        scf_ws,
+                        grad_ws,
+                        irc_ws,
+                        options.use_nddo,
+                    );
+                    current_energy_ev = ev;
+                    current_heat_kcal = hk;
+                    current_rms_cart = rc;
+                    current_rms_mw = rm;
+                    accepted = true;
+                    break;
+                }
+                step_scale *= 0.4;
+            }
+
+            if !accepted || disp < options.corrector_tol {
+                _corrector_converged = disp < options.corrector_tol;
                 break;
             }
         }

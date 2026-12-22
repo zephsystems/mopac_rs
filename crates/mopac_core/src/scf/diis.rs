@@ -22,9 +22,9 @@
 //! pre-allocated 64-byte cache-line aligned matrix ring buffers.
 
 use crate::types::AlignedMatrix;
+use faer::Accum;
 use faer::linalg::matmul::matmul;
 use faer::mat::{MatMut, MatRef};
-use faer::{Accum, Par};
 
 /// Maximum number of past Fock/Error matrices retained in the DIIS subspace.
 pub const MAX_DIIS_CAPACITY: usize = 8;
@@ -211,7 +211,7 @@ impl DiisWorkspace {
 
         // 1. Compute M = F * P into tmp_mult (faer SIMD/Rayon GEMM for norbs >= 24).
         if norbs >= 24 {
-            let par = if norbs >= 96 { Par::rayon(0) } else { Par::Seq };
+            let par = crate::threading::faer_par(norbs, 96);
             let f_ref = MatRef::from_row_major_slice(&fock.data[..], norbs, norbs);
             let p_ref = MatRef::from_row_major_slice(&density.data[..], norbs, norbs);
             let m_mut = MatMut::from_row_major_slice_mut(&mut tmp_mult.data[..], norbs, norbs);

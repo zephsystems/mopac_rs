@@ -4,6 +4,7 @@ target/
 Cargo.lock
 *.so
 *.pyd
+*.dylib
 
 # Test outputs & temporary files
 *.out
@@ -43,4 +44,8 @@ benchmarks/chemotheque/*audit_results.json
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Local Cargo overrides
+.cargo/config.toml
+ram_isolation/
 

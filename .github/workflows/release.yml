@@ -4,9 +4,11 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   build-and-release:
@@ -18,6 +20,14 @@ jobs:
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify Tag Matches Workspace Version
+        run: |
+          WS_VERSION=$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')
+          if [[ "${GITHUB_REF_NAME}" == v* ]] && [[ "${GITHUB_REF_NAME}" != "v${WS_VERSION}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml workspace version v${WS_VERSION}" >&2
+            exit 1
+          fi
 
       - name: Install System Dependencies (Vulkan)
         run: |
@@ -39,6 +49,7 @@ jobs:
           ./scripts/build_deb.sh "${GITHUB_REF_NAME}"
 
       - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           body_path: RELEASE_DRAFT.md
@@ -51,12 +62,31 @@ jobs:
           draft: false
           prerelease: false
 
-      - name: Publish to Crates.io
+      - name: Detect Crates.io Authentication Mode
+        id: crates_auth_mode
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          STATIC_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
         run: |
-          if [ -n "$CARGO_REGISTRY_TOKEN" ]; then
-            ./scripts/publish_crates.sh
+          if [ -n "$STATIC_TOKEN" ]; then
+            echo "use_oidc=false" >> "$GITHUB_OUTPUT"
           else
-            echo "CARGO_REGISTRY_TOKEN is not configured; skipping crates.io publishing."
+            echo "use_oidc=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Authenticate with Crates.io via OIDC Trusted Publishing
+        id: crates_oidc
+        if: startsWith(github.ref, 'refs/tags/v') && steps.crates_auth_mode.outputs.use_oidc == 'true'
+        continue-on-error: true
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish to Crates.io
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN || steps.crates_oidc.outputs.token }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::Crates.io publishing is not configured. Configure Trusted Publishing for mopac_core, mopac_gpu, and mopac (repo: zephsystems/mopac_rs, workflow: release.yml) on crates.io, or set secrets.CRATES_IO_TOKEN." >&2
+            exit 1
+          fi
+          ./scripts/publish_crates.sh

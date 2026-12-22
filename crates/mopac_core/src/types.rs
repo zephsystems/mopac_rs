@@ -462,3 +462,20 @@ impl ScfWorkspace {
         }
     }
 }
+
+/// Control signal returned by iterative solver callbacks (SCF, L-BFGS, MOZYME, Hessian).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IterationControl {
+    Continue,
+    Abort,
+}
+
+/// Progress snapshot emitted at each iterative solver step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IterationProgress {
+    pub iteration: usize,
+    pub total_energy_ev: f64,
+    pub delta_e_ev: f64,
+    pub residual: f64,
+    pub elapsed_ms: f64,
+}

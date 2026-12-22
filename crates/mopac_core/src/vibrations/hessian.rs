@@ -10,14 +10,21 @@ use crate::constants::codata2018::{
     BOLTZMANN_CONSTANT_J_K, EV_TO_KCAL_MOL, GAS_CONSTANT_CAL, PLANCK_CONSTANT_ERG_S,
 };
 use crate::constants::standard_atomic_mass;
+use crate::corrections::{DispersionModel, apply_noncovalent_energy_and_gradients};
 use crate::gradients::nuclear_gradients::{
-    GradientWorkspace, compute_cartesian_gradients_with_options,
+    GradientWorkspace, compute_cartesian_gradients_with_environment,
 };
 use crate::parameters::ParameterModel;
+use crate::properties::apply_model_valence_corrections_and_gradients;
 use crate::scf::eigensolver::diagonalize_symmetric;
-use crate::scf::scf_loop::{ScfOptions, run_rhf_scf_with_options};
-use crate::types::{AlignedMatrix, AlignedVec64, MolecularBatch, ScfWorkspace};
+use crate::scf::scf_loop::{
+    ScfOptions, run_rhf_scf_with_options_and_callback, run_rhf_scf_with_options_and_solvation,
+};
+use crate::types::{
+    AlignedMatrix, AlignedVec64, IterationControl, IterationProgress, MolecularBatch, ScfWorkspace,
+};
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Conversion factor from $\sqrt{\text{kcal} / (\text{mol} \cdot \text{\AA}^2 \cdot \text{amu})}$ to $\text{cm}^{-1}$.
 ///
@@ -54,6 +61,12 @@ pub struct HessianOptions {
     pub custom_masses: Option<Vec<f64>>,
     /// Number of parallel worker threads. None = global pool, Some(1) = serial fallback, Some(k) = bounded to k threads.
     pub n_threads: Option<usize>,
+    /// Optional empirical dispersion correction (D3-BJ, PM6-DH+, PM7).
+    pub dispersion: Option<DispersionModel>,
+    /// Enable H4 hydrogen bonding correction in Hessian evaluation.
+    pub h_bonds: bool,
+    /// Enable short-range H-H repulsion correction in Hessian evaluation.
+    pub hh_repulsion: bool,
 }
 
 impl Default for HessianOptions {
@@ -68,6 +81,9 @@ impl Default for HessianOptions {
             rotational_symmetry_number: 1.0,
             custom_masses: None,
             n_threads: None,
+            dispersion: None,
+            h_bonds: false,
+            hh_repulsion: false,
         }
     }
 }
@@ -147,9 +163,45 @@ pub fn compute_hessian_and_frequencies(
     scf_opts: &ScfOptions,
     hess_opts: &HessianOptions,
 ) -> HessianResult {
+    try_compute_hessian_and_frequencies_with_abort(batch, model, ws, scf_opts, hess_opts, None)
+        .expect("Base SCF must converge before computing Hessian")
+}
+
+/// Evaluates Cartesian Hessian matrix, harmonic frequencies, and thermodynamics, returning a
+/// descriptive error if base SCF fails or if `abort_flag` is signaled.
+pub fn try_compute_hessian_and_frequencies_with_abort(
+    batch: &mut MolecularBatch,
+    model: &dyn ParameterModel,
+    ws: &mut ScfWorkspace,
+    scf_opts: &ScfOptions,
+    hess_opts: &HessianOptions,
+    abort_flag: Option<&AtomicBool>,
+) -> Result<HessianResult, String> {
+    try_compute_hessian_and_frequencies_with_control::<fn(IterationProgress) -> IterationControl>(
+        batch, model, ws, scf_opts, hess_opts, abort_flag, None,
+    )
+}
+
+/// Evaluates Cartesian Hessian matrix, harmonic frequencies, and thermodynamics with an optional
+/// thread-safe progress/abort callback reporting base SCF iterations and displaced coordinate columns.
+pub fn try_compute_hessian_and_frequencies_with_control<F>(
+    batch: &mut MolecularBatch,
+    model: &dyn ParameterModel,
+    ws: &mut ScfWorkspace,
+    scf_opts: &ScfOptions,
+    hess_opts: &HessianOptions,
+    abort_flag: Option<&AtomicBool>,
+    progress_callback: Option<&F>,
+) -> Result<HessianResult, String>
+where
+    F: Fn(IterationProgress) -> IterationControl + Sync,
+{
     let natoms = batch.natoms;
     let n3 = 3 * natoms;
-    assert!(natoms >= 1, "MolecularBatch must contain at least 1 atom");
+    if natoms == 0 {
+        return Err("MolecularBatch must contain at least 1 atom".to_string());
+    }
+    let t_start = std::time::Instant::now();
 
     // 1. Fetch authentic IUPAC standard atomic masses or custom isotopic masses
     let masses: Vec<f64> = if let Some(ref cm) = hess_opts.custom_masses {
@@ -174,11 +226,32 @@ pub fn compute_hessian_and_frequencies(
     let mut tight_scf_opts = scf_opts.clone();
     tight_scf_opts.energy_tol_ev = tight_scf_opts.energy_tol_ev.min(1e-9);
     tight_scf_opts.density_tol = tight_scf_opts.density_tol.min(1e-8);
-    let base_scf = run_rhf_scf_with_options(batch, model, ws, &tight_scf_opts);
-    assert!(
-        base_scf.converged,
-        "Base SCF must converge before computing Hessian"
-    );
+    let (base_scf, _, _, base_aborted) = if let Some(cb) = progress_callback {
+        let mut scf_cb = |ev: IterationProgress| {
+            let ctl = cb(ev);
+            if ctl == IterationControl::Abort
+                && let Some(flag) = abort_flag
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+            ctl
+        };
+        run_rhf_scf_with_options_and_callback(batch, model, ws, &tight_scf_opts, Some(&mut scf_cb))
+    } else {
+        run_rhf_scf_with_options_and_callback::<fn(IterationProgress) -> IterationControl>(
+            batch,
+            model,
+            ws,
+            &tight_scf_opts,
+            None,
+        )
+    };
+    if base_aborted || abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return Err("Hessian frequency calculation aborted".to_string());
+    }
+    if !base_scf.converged {
+        return Err("Base SCF failed to converge before computing Hessian".to_string());
+    }
 
     // Save initial converged density for warm-starts and frozen evaluations
     let init_density = ws.density.clone();
@@ -191,62 +264,105 @@ pub fn compute_hessian_and_frequencies(
     let mut warm_scf_opts = tight_scf_opts;
     warm_scf_opts.reuse_density = true;
 
+    let evaluate_displaced_grad = |local_batch: &mut MolecularBatch,
+                                   local_ws: &mut ScfWorkspace,
+                                   local_grad_ws: &mut GradientWorkspace,
+                                   grad_out: &mut [[f64; 3]]| {
+        let (cosmo_state, gbsa_state) = if hess_opts.recompute_scf {
+            local_ws.reset_for_new_geometry(true);
+            local_ws.density.copy_from(&init_density);
+            let (_r, cs, gs) = run_rhf_scf_with_options_and_solvation(
+                local_batch,
+                model,
+                local_ws,
+                &warm_scf_opts,
+            );
+            (cs, gs)
+        } else {
+            local_ws.density.copy_from(&init_density);
+            let cs = warm_scf_opts
+                .cosmo
+                .and_then(|p| crate::solvation::CosmoState::initialize(local_batch, model, p).ok());
+            let gs = warm_scf_opts
+                .gbsa
+                .map(|p| crate::solvation::GbsaState::initialize(local_batch, model, p));
+            (cs, gs)
+        };
+        compute_cartesian_gradients_with_environment(
+            local_batch,
+            model,
+            &local_ws.density,
+            local_grad_ws,
+            grad_out,
+            hess_opts.use_nddo,
+            cosmo_state.as_ref(),
+            gbsa_state.as_ref(),
+            warm_scf_opts.external_charges.as_deref(),
+        );
+        let _ = apply_noncovalent_energy_and_gradients(
+            local_batch,
+            hess_opts.dispersion,
+            hess_opts.h_bonds,
+            hess_opts.hh_repulsion,
+            grad_out,
+        );
+        let _ = apply_model_valence_corrections_and_gradients(
+            local_batch,
+            model.name(),
+            Some(grad_out),
+        );
+    };
+
+    let completed_cols = AtomicUsize::new(0);
+    let pin_inner_workers = hess_opts.n_threads != Some(1) && n3 >= 16;
     let hessian_columns: Vec<Vec<f64>> =
         crate::threading::run_with_thread_pool(hess_opts.n_threads, || {
             (0..n3)
                 .into_par_iter()
                 .map_init(
                     || {
+                        let inner_pool = pin_inner_workers.then(|| {
+                            rayon::ThreadPoolBuilder::new()
+                                .num_threads(1)
+                                .thread_name(|idx| format!("mopac-hess-inner-{}", idx))
+                                .build()
+                                .expect("Failed to initialize 1-thread Hessian worker pool")
+                        });
                         (
                             batch.clone(),
                             ScfWorkspace::allocate(batch.norbs),
                             GradientWorkspace::allocate(batch.norbs),
                             vec![[0.0; 3]; natoms],
                             vec![[0.0; 3]; natoms],
+                            inner_pool,
                         )
                     },
-                    |(local_batch, local_ws, local_grad_ws, g_plus, g_minus), col| {
+                    |(local_batch, local_ws, local_grad_ws, g_plus, g_minus, inner_pool), col| {
+                        if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                            return Vec::new();
+                        }
                         let a = col / 3;
                         let alpha = col % 3;
 
-                        // --- Coordinate +delta ---
-                        displace_coord(local_batch, a, alpha, delta);
-                        if hess_opts.recompute_scf {
-                            local_ws.reset_for_new_geometry(true);
-                            local_ws.density.copy_from(&init_density);
-                            run_rhf_scf_with_options(local_batch, model, local_ws, &warm_scf_opts);
+                        let mut eval_column_pair = || {
+                            // --- Coordinate +delta ---
+                            displace_coord(local_batch, a, alpha, delta);
+                            evaluate_displaced_grad(local_batch, local_ws, local_grad_ws, g_plus);
+
+                            // --- Coordinate -delta ---
+                            displace_coord(local_batch, a, alpha, -2.0 * delta);
+                            evaluate_displaced_grad(local_batch, local_ws, local_grad_ws, g_minus);
+
+                            // Restore exact baseline coordinate before reusing thread-local batch
+                            local_batch.x[a] = batch.x[a];
+                            local_batch.y[a] = batch.y[a];
+                            local_batch.z[a] = batch.z[a];
+                        };
+                        if let Some(pool) = inner_pool.as_ref() {
+                            pool.install(&mut eval_column_pair);
                         } else {
-                            local_ws.density.copy_from(&init_density);
+                            eval_column_pair();
                         }
-                        compute_cartesian_gradients_with_options(
-                            local_batch,
-                            model,
-                            &local_ws.density,
-                            local_grad_ws,
-                            g_plus,
-                            hess_opts.use_nddo,
-                        );
-
-                        // --- Coordinate -delta ---
-                        displace_coord(local_batch, a, alpha, -2.0 * delta);
-                        if hess_opts.recompute_scf {
-                            local_ws.reset_for_new_geometry(true);
-                            local_ws.density.copy_from(&init_density);
-                            run_rhf_scf_with_options(local_batch, model, local_ws, &warm_scf_opts);
-                        }
-                        compute_cartesian_gradients_with_options(
-                            local_batch,
-                            model,
-                            &local_ws.density,
-                            local_grad_ws,
-                            g_minus,
-                            hess_opts.use_nddo,
-                        );
-
-                        // Restore exact baseline coordinate before reusing thread-local batch
-                        local_batch.x[a] = batch.x[a];
-                        local_batch.y[a] = batch.y[a];
-                        local_batch.z[a] = batch.z[a];
 
                         let mut col_vals = Vec::with_capacity(n3);
                         for b in 0..natoms {
@@ -257,11 +373,30 @@ pub fn compute_hessian_and_frequencies(
                                 col_vals.push(dg);
                             }
                         }
+                        let done = completed_cols.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Some(cb) = progress_callback
+                            && cb(IterationProgress {
+                                iteration: done,
+                                total_energy_ev: base_scf.total_energy_ev,
+                                delta_e_ev: (done as f64) / (n3 as f64),
+                                residual: (n3 - done) as f64,
+                                elapsed_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                            }) == IterationControl::Abort
+                            && let Some(flag) = abort_flag
+                        {
+                            flag.store(true, Ordering::Relaxed);
+                        }
                         col_vals
                     },
                 )
                 .collect()
         });
+
+    if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed))
+        || hessian_columns.iter().any(|c| c.is_empty())
+    {
+        return Err("Hessian frequency calculation aborted".to_string());
+    }
 
     for (col, col_vals) in hessian_columns.into_iter().enumerate() {
         for (row, val) in col_vals.into_iter().enumerate() {
@@ -414,7 +549,7 @@ pub fn compute_hessian_and_frequencies(
         hess_opts.rotational_symmetry_number,
     );
 
-    HessianResult {
+    Ok(HessianResult {
         cartesian_hessian,
         mass_weighted_hessian,
         all_frequencies_cm1,
@@ -422,7 +557,7 @@ pub fn compute_hessian_and_frequencies(
         normal_modes,
         zpve_kcal_mol,
         thermo,
-    }
+    })
 }
 
 /// Displace coordinate of atom $a$, component $\alpha \in \{0, 1, 2\}$ by $\Delta$.

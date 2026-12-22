@@ -3,9 +3,9 @@
 //! Licensed under the Apache License, Version 2.0 (the "License").
 
 use crate::types::AlignedMatrix;
+use faer::Accum;
 use faer::linalg::matmul::matmul;
 use faer::mat::{MatMut, MatRef};
-use faer::{Accum, Par};
 
 /// Compute the closed-shell (RHF) density matrix from molecular orbital eigenvectors $C$.
 ///
@@ -31,7 +31,7 @@ pub fn compute_density_matrix(
     }
 
     if norbs >= 24 {
-        let par = if norbs >= 96 { Par::rayon(0) } else { Par::Seq };
+        let par = crate::threading::faer_par(norbs, 96);
         let c_full = MatRef::from_row_major_slice(&eigenvectors.data[..], norbs, norbs);
         let c_occ = c_full.subcols(0, nocc);
         let p_mut = MatMut::from_row_major_slice_mut(&mut density.data[..], norbs, norbs);

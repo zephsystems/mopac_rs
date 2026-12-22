@@ -36,17 +36,54 @@ jobs:
           which mopac
           mopac --version
 
+      - name: Repository Hygiene & Packaging Integrity Check
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib, re
+          for req in [
+              "README.md",
+              "README_CRATES.md",
+              "README_PYPI.md",
+              "python/mopac_py/py.typed",
+              "python/mopac_py/_core.pyi",
+          ]:
+              assert pathlib.Path(req).exists(), f"Missing required file: {req}"
+          for name in ["coulomb", "coulomb_fp32", "core_repulsion", "orbital_grid", "density_grid"]:
+              assert pathlib.Path(f"crates/mopac_gpu/shaders/{name}.spv").exists(), f"Missing {name}.spv"
+              assert pathlib.Path(f"crates/mopac_gpu/shaders/ptx/{name}.ptx").exists(), f"Missing {name}.ptx"
+              assert pathlib.Path(f"crates/mopac_gpu/shaders/ptx/{name}.kernel.cu").exists(), f"Missing {name}.kernel.cu"
+          assert not pathlib.Path(".cargo/config.toml").exists(), "Local .cargo/config.toml must not exist in CI"
+          emoji = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+          local_path = re.compile(r"/home/(?!runner\b)[a-z0-9_-]+/")
+          for p in sorted(pathlib.Path(".").rglob("*")):
+              if any(x in p.parts for x in [".git", "target", ".venv", "__pycache__", "shaders"]):
+                  continue
+              if p.suffix in {".rs", ".py", ".pyi", ".md", ".toml", ".yml", ".yaml", ".sh", ".cff"}:
+                  txt = p.read_text(encoding="utf-8", errors="ignore")
+                  assert not emoji.search(txt), f"Emoji found in {p}"
+                  assert not local_path.search(txt), f"Local path found in {p}"
+          print("Hygiene & packaging integrity check passed.")
+          PYEOF
+
       - name: Rustfmt Formatting Check
         run: cargo fmt --all -- --check
 
       - name: Workspace Compilation Check
-        run: cargo check --workspace --all-targets
+        run: |
+          cargo check --workspace --all-targets
+          cargo check -p mopac_core --all-targets --features versor
+          cargo check -p mopac --all-targets --features versor
 
       - name: Clippy Linter Audit (Zero Warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p mopac_core --all-targets --features versor -- -D warnings
+          cargo clippy -p mopac --all-targets --features versor -- -D warnings
 
       - name: Full Automated Scrutiny & Unit Tests
-        run: cargo test --workspace --verbose
+        run: |
+          cargo test --workspace
+          cargo test -p mopac_core --features versor --test bomd_phase1_gate --test reaction_dynamics
 
       - name: Build Optimized Release Binary
         run: cargo build --release --bin mopac
@@ -67,7 +104,10 @@ jobs:
       - name: Python Bindings Build & Verification
         run: |
           cargo build --release -p mopac_py
-          python3 crates/mopac_py/tests/test_python_api.py
+          cp target/release/lib_core.so python/mopac_py/_core.so
+          PYTHONPATH=python python3 crates/mopac_py/tests/test_python_api.py
+          python3 -m pip install --quiet pytest || true
+          PYTHONPATH=python python3 -m pytest -q crates/mopac_py/tests/test_bomd_packaging.py crates/mopac_py/tests/test_molecule_and_workflow.py
 
   benchmark-provenance:
     name: Benchmark Provenance Stamp

@@ -183,7 +183,7 @@ fn test_phase1_bomd_nve_gate_water_alanine_and_dmds() {
             }
         }
 
-        // 2. Vacuum + D3-BJ + H4 + H-H repulsion on Alanine
+        // 2. Vacuum + D3-zero + H4 + H-H repulsion on Alanine
         if name == "Alanine" {
             let mut batch = relaxed.clone();
             let mut scf_ws = ScfWorkspace::allocate(batch.norbs);
@@ -200,7 +200,7 @@ fn test_phase1_bomd_nve_gate_water_alanine_and_dmds() {
                 use_nddo: true,
                 scf_energy_tol: 1e-8,
                 scf_density_tol: 1e-5,
-                dispersion: Some(DispersionModel::D3Bj),
+                dispersion: Some(DispersionModel::D3Zero),
                 h4_params: Some(H4Parameters::default()),
                 use_hh_repulsion: true,
                 density_extrapolation: DensityExtrapolation::XlBomdK3,
@@ -288,7 +288,7 @@ fn test_phase1_bomd_nve_gate_water_alanine_and_dmds() {
             assert!(res.final_energy_ev.is_finite());
         }
 
-        // 4. Fase 2 Gate: Smooth radial ALPB (GB/OBC-II) NVE with XL-K3 and Subspace(4)
+        // 4. Phase 2 Gate: Smooth radial ALPB (GB/OBC-II) NVE with XL-K3 and Subspace(4)
         for (label, extrap) in [
             ("ALPB/XL-K3", DensityExtrapolation::XlBomdK3),
             ("ALPB/Sub4", DensityExtrapolation::Subspace { order: 4 }),
@@ -335,7 +335,7 @@ fn test_phase1_bomd_nve_gate_water_alanine_and_dmds() {
             );
             if mev_per_atom >= 0.5 {
                 failures.push(format!(
-                    "{name} ({label}) exceeded Fase 2 0.5 meV/atom ALPB NVE drift gate: {mev_per_atom:.4} meV/atom"
+                    "{name} ({label}) exceeded Phase 2 0.5 meV/atom ALPB NVE drift gate: {mev_per_atom:.4} meV/atom"
                 ));
             }
             if res.final_com_momentum_norm >= 1e-8 {

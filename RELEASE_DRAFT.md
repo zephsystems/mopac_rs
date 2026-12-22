@@ -1,69 +1,134 @@
-# Release Notes: MOPAC_RS v0.3.0
+# MOPAC_RS v0.2.1 — Release Overview
 
-> **Status**: Release v0.3.0 — Quantum Born-Oppenheimer MD, True-SoA ALPB, $\mathrm{Cl}(3,0)$ Rotor `dcart`, and $O(N)$ `SP2 BCSR` Dispatcher  
-> **Date**: 2026-12-10  
-> **Base Branch**: `main`  
-> **Target Tag**: `v0.3.0`
+**Fast, reproducible semi-empirical quantum chemistry and Born-Oppenheimer MD in Rust & Python.**  
+Built on `versorc-math 0.2.2` (`crates.io`) with true coordination-dependent Grimme `D3-zero` / `D3-BJ`, native `PM7` hydrogen bonding, `ALPB` implicit solvation, `Cl3Rotor` analytical gradients, automatic sparse `O(N)` `SP2 BCSR` diagonalization, and universal `Slang AOT` GPU kernels (`CUDA` PTX/NVRTC + `Vulkan` SPIR-V, automatic CPU fallback).
 
 ---
 
-## 1. Visual Highlight — Real-Time Quantum Charge Dynamics in Pure Rust
+## At a Glance — 4 Data-Backed Takeaways
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/v0.3.0/assets/oxytocin_fase3_qcharge_movie.gif" alt="Oxytocin 1.0 ps Quantum BOMD — Real-Time Mulliken Charge Dynamics" width="760">
-</p>
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/v0.3.0/assets/oxytocin_fase3_quantum_render.png" alt="Oxytocin 1.0 ps Quantum BOMD 4-Panel Analysis" width="900">
-</p>
-
----
-
-## 2. Benchmark Summary vs. `xtb` and `GROMACS 2026.3` (`AMBER99SB-ILDN`)
-
-All timings measured on Linux `x86_64` (AMD Ryzen 7 170, 8 threads, `dt = 0.5 fs`, `300 K`):
-
-| Test Event | `GROMACS 2026.3` (`amber99sb-ildn`) | `xtb v6.8.0` (`GFN2-xTB`) | `mopac_rs v0.3.0` (`PM6-D3H4`, Pure Rust) |
-| :--- | :--- | :--- | :--- |
-| **Oxytocin 1.0 ps** (`136` at., `353` orb., S–S bridge) | `0.023 ms/step`; frozen charges (`Δq = 0.000 e`); dipole `28.27 ± 2.10 D` | `87.59 ms/step` (`GFN2 + MKL`) | **`62.35 ms/step`** steady (`74.78 ms` unthrottled ALPB Fase 3); dynamic **`Δq(S1) = 0.456 e`**, **`Δq(S6) = 0.307 e`** (COSMO: `Δq = 0.321 / 0.212 e`, dipole `30.44 ± 6.63 D`) |
-| **Asp–His Proton Jump** (`54` at., `138` orb.) | `0.019 ms/step`; **impossible** (harmonic N–H bond locks proton at `1.035 Å`) | — | **`12.95 ms/step`**; **spontaneous proton transfer at `t = 9.0 fs`** (`d(N–H): 1.042 -> 2.119 Å`, `d(O–H): 1.645 -> 0.910 Å`, Wiberg **`B(N–H): 0.7265 -> 0.0134`**, **`B(O–H): 0.1040 -> 0.8234`**) |
-| **Crambin `1CRN`** (`642` at., `1,653` orb., 3 S–S bridges) | `0.063 ms/step`; `RMSD = 0.650 Å`; `Δq(SG) = 0.000 e` | `4,615.6 ms/step` MD (vac, `shake=0`) | **`2,039.5 ms/step`** vac (**`2.26×` faster than `xtb`**) / `2,578.4 ms/step` COSMO (with persistent SP2 latch & `d`-orb threshold); `Δq(SG) = 0.0230 e` in `5 fs` |
-| **$O(N)$ `SP2 BCSR` Scaling** (`Ala_90` `2,256` / `Ala_180` `4,506` orb.) | — | — | **`2.10×`** (`S4`, `1.87×` full SCF) to **`13.58×`** (`S5`, `3.91×–5.19×` full SCF) solver speedup vs `faer` EVD (`|ΔE|/at <= 1.35e-9 kcal/mol`) |
-
----
-
-## 3. What's New in `v0.3.0`
-
-1. **Production Born-Oppenheimer MD (`mopac_core::md`)**:
-   - Canonical Bussi–Donadio–Parrinello velocity-rescaling thermostat (`DrcEnsemble::NvtCsvr` with deterministic `ChaCha8Rng`), Velocity-Verlet integrator, COM linear/angular momentum projection, and optional spherical droplet wall (`SphericalWall`).
-   - Extended-Lagrangian density extrapolation (`XlBomdPredictor` / `XlBomdK3` + McWeeny purification) and equivariant local neural initial-guess predictor (`LocalNeuralPredictor`, `--features ml-guess`).
-2. **True-SoA ALPB Implicit Solvation (`mopac_core::solvation::gbsa`) & Regularized $\mathcal{Cl}(4,1)$ COSMO**:
-   - Smooth HCT-descreened ALPB Born radii and analytical forces (`GbsaParams`, `GbsaState`).
-   - Finite-area Gaussian softening in `cosmo.rs` with exact analytical derivatives and $\mathcal{Cl}(4,1)$ `CgaSphere64` sphere intersections (`cavity.rs`), cutting Alanine COSMO NVE drift $30\times$ (`34.85 -> 1.15 meV/atom`).
-3. **Analytical $\mathrm{Cl}(3,0)$ Rotor `dcart` Gradients (`local_cl3_dcart.rs`)**:
-   - Local $+z$ frame transformation of pair density blocks with 2-point radial derivative and analytical $\mathfrak{so}(3) \cong \mathrm{Cl}_2(3,0)$ transverse gradients (`7.89e-7 kcal/(mol·Å)` max error vs 6-point numerical reference).
-4. **Automatic Two-Regime SCF Dispatcher (`faer` EVD + `versorc_math::sp2` BCSR)**:
-   - Dispatches $N_{\text{orbs}} \ge 1{,}500$ (`sp` basis) or $N_{\text{orbs}} \ge 2{,}000$ (`d`-orbital basis such as sulfur) under `--features versor` to 64-byte aligned block-sparse Niklasson SP2 (`AVX2/FMA` `*_auto` with scalar fallback).
-   - Persistent `ScfWorkspace::sp2_latched_off` circuit breaker remembers small-gap SP2 non-convergence across consecutive BOMD steps without re-probing (reducing Crambin `1CRN` COSMO from `9,280.8` to `2,578.4 ms/step`).
-5. **Direct Visualization Exports (`Mol*` & `OVITO`)**:
-   - Binary CHARMM v24 `DcdWriter`, 5-column Mulliken `ExtendedXyzWriter`, and `export_mvs_trajectory_scene` emitting validated MolViewSpec v1.8 JSON scenes.
-
----
-
-## 4. Crate-by-Crate Release Status (`v0.3.0`)
-
-| Crate | Version | Key Updates in `v0.3.0` |
+| Question | Plain Answer | Supporting Measurement (`2026-12-21`) |
 | :--- | :--- | :--- |
-| **`mopac_core`** | `0.3.0` | `md` BOMD engine (`NvtCsvr`, `XlBomdK3`, `ml-guess`), True-SoA ALPB (`gbsa`), regularized $\mathcal{Cl}(4,1)$ COSMO, `Cl3Rotor` local `dcart`, `SP2 BCSR` two-regime SCF dispatcher + persistent latch, `DcdWriter`, `ExtendedXyzWriter`, `export_mvs_trajectory_scene`. |
-| **`mopac_gpu`** | `0.3.0` | Workspace alignment with `mopac_core 0.3.0`. |
-| **`mopac` (`mopac_cli`)** | `0.3.0` | Optional `versor` feature wiring and workspace alignment with `0.3.0`. |
-| **`mopac_py` (`mopac-py`)** | `0.3.0` | Workspace alignment with `0.3.0`. |
+| **1. Is it fast enough for real quantum MD?** | **Yes.** 1.0 ps of Oxytocin (136 atoms) runs in ~2 minutes on 8 CPU threads with zero thermal throttling. | **`59.76 ms/step` median** (`121.40 s` wall time, `Tctl: 44.6 -> 45.6 C`, `0` pauses), `1.47x` faster than `xtb v6.8.0` (`87.59 ms/step`). Steady-state profile: **`50.91 ms/step`**. |
+| **2. Does it match reference quantum chemistry and keep energy stable?** | **Yes.** Sub-`2e-5` parity on 601 non-covalent complexes and low `NVE` drift across two Hamiltonians. | `S66 + S66x8 + L7` vs. OpenMOPAC `v23.2.5`: **`MAX \|dE\| <= 1.6e-5 kcal/mol`**. `NVE` drift: **`0.0732`** (vac) / **`0.3868`** (`ALPB`) meV/atom (`PM6-D3H4`); **`0.1910 meV/atom`** (`PM7 + ALPB`). |
+| **3. Does realistic chemistry emerge without hard-coded rules?** | **Yes.** Changing only the solvent dielectric `epsilon` flips `Asp-His` between gas-phase neutralization, a tight pocket H-bond, and dissolved ions. | `epsilon = 1`: jumps at **`9.0 fs`** (`97.0%` on `O`). `epsilon = 4`: stable salt bridge (**`0.0%`**, `1.774 A`). `epsilon = 78.4`: ions separate (**`4.031 A`**). Sulfur charges fluctuate live (`dQ = 0.32-0.48 e`) in Oxytocin. |
+| **4. Does it scale past dense `O(N^3)` limits without breaking?** | **Yes.** Above 1,500 orbitals it switches automatically to sparse `O(N)` `SP2`, and falls back safely to dense `faer` whenever the HOMO-LUMO gap collapses. | At ~4,500 orbitals (`n = 3` replicates): **`14.64x`** (`Ala` alpha-helix), **`35.99x`** (polar `Ser` beta-strand), **`46.10x`** (`Ala` beta-strand) solver speedup; `\|dE\|/atom <= 8e-10 kcal/mol`. On narrow-gap `Ser_alpha_78` (`0.01 eV`) and `1CRN`, fallback preserves `0.000e0-2.49e-11 kcal/mol/atom`. |
+
+*(Also included: zero-boilerplate Python API `mopac_py` with `Molecule`, `fetch_pdb`, `scripts/run_pdb_bomd.py`, PEP 561 typing, and parallel batch workflows — 5 RDKit drug/bio molecules optimize and evaluate in `0.48 s`.)*
 
 ---
 
-## 5. Verification & Release Notes
+## Visual Summary
 
-- `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets -- -D warnings` (and `-p mopac_core --features versor --all-targets -- -D warnings`)
-- `cargo test -p mopac_core --features versor --lib` (54/54), `sp2_crossover_parity` (2/2 fast + S4/S5 parity/speedup), `export_tests` (13/13), `bomd_phase1_gate`.
-- Full technical audits: [`explanations/09_VERSORC_MATH_CROSSOVER_AUDIT.md`](explanations/09_VERSORC_MATH_CROSSOVER_AUDIT.md), [`explanations/10_BOMD_AND_SP2_PIPELINE_SUMMARY.md`](explanations/10_BOMD_AND_SP2_PIPELINE_SUMMARY.md), [`explanations/11_GROMACS_VS_QUANTUM_BENCHMARK.md`](explanations/11_GROMACS_VS_QUANTUM_BENCHMARK.md).
+### Quantum MD Speed, Step Breakdown, and Real Proton Jump
+<p align="center">
+  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/v0.2.1/assets/v021_bomd_benchmark_comparison.png" alt="Quantum MD speed, step breakdown, NVE drift, and Asp-His proton jump" width="940">
+</p>
+
+- **Left:** Shorter bars mean faster MD; `v0.2.1` completes 1.0 ps of Oxytocin in `121.4 s` at `~45 C`.
+- **Center:** Solving electron wavefunctions (SCF) accounts for `70%` of each step; non-covalent corrections (`D3-zero + H4 + H-H + N sp2`) cost `2.48 ms` (`4.9%`), matching legacy `D3-BJ` (`2.51 ms`).
+- **Right:** Actual bond-length trace (`PM6-D3H4`, gas phase `epsilon = 1`): `N-H` breaks, `O-H` forms at `t = 9.0 fs`, while classical `GROMACS` stays locked at `~1.03 A`.
+
+### Why Sparse `O(N)` SP2 Matters as Proteins Grow
+<p align="center">
+  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/v0.2.1/assets/v021_sp2_scaling_and_parity.png" alt="Scaling curve from Ala_4 to Ala_180 showing cubic wall vs sparse O(N) SP2" width="920">
+</p>
+
+- **Left (linear scale):** Standard dense diagonalization hits a cubic wall (`11.46 s` per solve at `Ala_180`), while sparse `SP2` stays nearly flat (`0.87 s`, `13.13x` single run / `14.64x` triplicate mean).
+- **Right (log-log scale):** Exact crossover near `~1,500` orbitals, where `MOPAC_RS` switches automatically when no `d`-orbital atoms are present (threshold rises to `2,000` with `d`-orbitals).
+
+### Watch It Happen (Archived `2026-12-09` Trajectories)
+<p align="center">
+  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/v0.2.1/assets/proton_transfer_mopac_vs_gromacs.gif" alt="Asp-His proton transfer: mopac-rs vs classical GROMACS" width="880">
+</p>
+<p align="center">
+  <em>Gas-phase limit (<code>epsilon = 1</code>, 300 fs). In implicit protein-pocket solvent (<code>ALPB epsilon = 4</code>) the ion pair stays H-bonded without collapsing; in bulk water (<code>epsilon = 78.4</code>) the ions separate.</em>
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/v0.2.1/assets/oxytocin_3_engines_comparison.gif" alt="Oxytocin 1.0 ps synchronized comparison: mopac-rs vs xtb vs GROMACS" width="900">
+</p>
+<p align="center">
+  <em>Synchronized 1.0 ps Oxytocin trajectories (2026-12-09 archive, pre-D3-zero fix). Only quantum MD resolves dynamic sulfur charge polarization across the S1-S6 bridge.</em>
+</p>
+
+---
+
+## Try It in 3 Commands
+
+```bash
+# 1. Run quantum MD on any protonated PDB (or fetch directly from RCSB)
+python3 scripts/run_pdb_bomd.py --pdb-id 1L2Y --charge 1 --optimize --steps 200 --solvation alpb
+
+# 2. Reproduce the v0.2.1 benchmarks and regenerate all charts from measured data
+bash scripts/reproduce_v021_benchmarks.sh
+python3 scripts/generate_v021_figures.py
+
+# 3. Run the multi-topology SP2 triplicate scaling audit
+RAYON_NUM_THREADS=8 RUSTFLAGS="-C target-cpu=native" \
+  cargo run --release -p mopac_core --features versor --example sp2_triplicate_audit
+```
+
+---
+
+## Technical Deep Dive & Reproducibility Audit (Specialized Review)
+
+<details>
+<summary>Expand full triplicate tables, dielectric sweep, analytical gradients, GPU/CPU packaging notes, and known limits</summary>
+
+### A. Multi-Topology Triplicate Scaling Audit (`O(N^3)` EVD vs. Sparse `O(N)` SP2)
+
+All timings report `mean +/- SD` across `n = 3` independent solver evaluations on the converged Fock matrix (`versorc-math 0.2.2`, `RAYON_NUM_THREADS=8`, `RUSTFLAGS="-C target-cpu=native"`, `k10temp Tctl` peak `57.2-59.0 C`, zero throttling). Raw data: [`benchmarks/v021_reproduction/sp2_triplicate_metrics.json`](benchmarks/v021_reproduction/sp2_triplicate_metrics.json).
+
+**Medium regime (~2,256-2,268 orbitals, full SCF parity checked):**
+
+| Polypeptide (explicit H) | Motif / Chemistry | HOMO-LUMO Gap | Block NNZ | `faer` EVD (ms, n=3) | `SP2` `1e-8` (ms, n=3) | Solver Speedup | Full SCF (`faer` -> `SP2`) | `\|dE\|/atom` (kcal/mol) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Ala_alpha_90` (903 at.) | alpha-helix (hydrophobic) | 6.03 eV | 22.6% | 997.4 +/- 7.3 | 438.7 +/- 6.0 | 2.27x | 18.05 -> 10.25 s (1.76x) | 5.83e-10 |
+| `Ala_310_90` (903 at.) | 3_10-helix (hydrophobic) | 6.96 eV | 19.9% | 923.7 +/- 11.5 | 314.2 +/- 10.9 | 2.94x | 18.06 -> 7.67 s (2.35x) | 7.97e-10 |
+| `Ser_beta_78` (861 at.) | beta-strand (polar `-OH`) | 10.06 eV | 12.2% | 1,001.4 +/- 51.8 | 129.4 +/- 0.5 | 7.74x | 18.78 -> 5.03 s (3.74x) | 4.37e-10 |
+| `Ala_beta_90` (903 at.) | beta-strand (hydrophobic) | 8.98 eV | 11.1% | 1,186.8 +/- 161.3 | 118.1 +/- 2.6 | 10.05x | 17.25 -> 4.59 s (3.75x) | 1.31e-10 |
+| `Ser_alpha_78` (control) | collapsed gap (unrelaxed) | 0.01 eV | 2.2% | 1,134.2 +/- 92.0 | latched off -> `faer` | 0.96x (SCF) | 102.30 -> 107.08 s (n/c) | 2.49e-11 |
+
+**Large regime (~4,501-4,506 orbitals, solver-only triplicate + converged SP2 SCF):**
+
+| Polypeptide (explicit H) | Motif / Chemistry | HOMO-LUMO Gap | Block NNZ | `faer` EVD (ms, n=3) | `SP2` `1e-8` (ms, n=3) | Solver Speedup | Full SP2 SCF (conv.) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Ala_alpha_180` (1,803 at.) | alpha-helix (hydrophobic) | 5.95 eV | 11.7% | 12,817.6 +/- 442.5 | 875.5 +/- 4.3 | 14.64x | 33.56 s (14 iters) |
+| `Ser_beta_155` (1,708 at.) | beta-strand (polar `-OH`) | 10.06 eV | 6.3% | 13,492.7 +/- 451.5 | 374.9 +/- 28.9 | 35.99x | 24.94 s (13 iters) |
+| `Ala_beta_180` (1,803 at.) | beta-strand (hydrophobic) | 8.98 eV | 5.6% | 12,777.6 +/- 272.7 | 277.2 +/- 3.9 | 46.10x | 22.83 s (13 iters) |
+
+`SP2` routing and the `d`-orbital guard (`>= 2,000` orbitals) are evaluated **per `MolecularBatch`** (not globally across a multi-molecule batch), with a per-`ScfWorkspace` fallback latch (`sp2_latched_off`) after two consecutive non-converged SP2 iterations.
+
+### B. Emergent Dielectric Response — `Asp-His` (`HIP+ / ASP-`, 54 atoms, 300 fs)
+
+Changing **only** the `ALPB` dielectric constant (`epsilon`) shifts the physical regime without any hard-coded proton-transfer rules (`PM6-D3H4`, `600` steps x `0.5 fs`, `NVT-CSVR 300 K`, same seed):
+
+| Dielectric Environment | `epsilon` | First `N -> O` Transfer | Time Spent on `OD2` | Final `d(N-H)` / `d(O-H)` |
+| :--- | :---: | :---: | :---: | :---: |
+| Vacuum (gas phase) | 1.0 | `t = 9.0 fs` | 97.0% | `2.267 A` / `0.897 A` |
+| Protein-pocket proxy (`ALPB`) | 4.0 | None in 300 fs | 0.0% | `1.072 A` / `1.774 A` |
+| Bulk water (`ALPB`) | 78.4 | None in 300 fs | 0.0% | `1.008 A` / `4.031 A` |
+
+### C. Cross-Hamiltonian Conservation, Parity & Analytical Gradient Checks
+
+- **Campaign 1A (`S66` + `S66x8` + `L7`, 601 complexes, `0.9x..2.0x`) vs. OpenMOPAC `v23.2.5`:** `MAX |dE| <= 1.6e-5 kcal/mol` across `PM6`, `PM7`, and `PM6-D3H4` (true `D3-zero`).
+- **Oxytocin `PM7 + ALPB` `NVE` (136 at., 100 steps, `dt = 0.5 fs`):** `max_drift = 0.1910 meV/atom`, `d(S-S) = 1.991..2.040 A` (matching `PM6-D3H4` `NVE` drift: `0.0732` vacuum / `0.3868 meV/atom` ALPB).
+- **Crambin `1CRN` (642 at., 1,653 orb., 3 S-S bridges, true `D3-zero`):** `d`-orbital threshold keeps `1CRN` on `faer`: `2,422.7 ms/step` steady (vac) / `3,394.8 ms/step` steady (COSMO, matching explicit `faer` `3,309.7 ms/step`), `max dQ(SG) = 0.0213-0.0233 e`, exact parity `|dE|/atom = 0.000e0 kcal/mol`.
+- **H-bonded dimer gradients vs. central FD (`h = 1e-4 A`):** `WaterWater` (`PM7` `4.52e-4`, `PM6-D3H4` `5.73e-5`), `PeptidePeptide` (`PM7` `2.92e-4`, `PM6-D3H4` `2.88e-4`), `UracilUracilBP` (`PM6-D3H4` `2.87e-4 kcal/(mol*A)`). On planar `UracilUracilBP` (`PM7` `atom 20 N, z`), `EH_plus` sits near a piecewise cusp (`|check| = 0`); refining the step to `h = 1e-5 A` confirms `|ana - FD| = 4.9e-5 kcal/(mol*A)` (and `1.47e-5` off-plane at `z = +0.05 A`).
+- **RDKit multi-molecule batch (`PM6-D3H4`, 8 workers):** Aspirin, Caffeine, Ibuprofen, Acetaminophen, and Glycine optimize and evaluate in `0.48 s` (`5/5` converged, DataFrame `(5, 16)`).
+
+### D. Universal GPU Coverage & Packaging Architecture
+
+- **`mopac_gpu` (`default = ["gpu-universal"]`)** wraps 5 precompiled `.slang` AOT kernels (`coulomb`, `coulomb_fp32`, `core_repulsion`, `orbital_grid`, `density_grid`) as `.spv` (Vulkan), `.ptx` (CUDA), and `.kernel.cu` (NVRTC fallback) — **180,342 bytes (`~176 KiB`)** total embedded assets, with zero `build.rs`, `slangc`, or `nvcc` required at install time. Fixed a concurrent Vulkan `SIGSEGV` via `VK_LIFECYCLE_LOCK` and cached `ash::Entry`.
+- **Crate tree:** `mopac_core` (`default = []`, `735.7 KiB` `.crate`, pure CPU, no GPU/shaders), `versorc-math 0.2.2` (`default = []`, `540 KiB` `.crate`), `mopac_gpu`, `mopac` (CLI), and `mopac_py` (`_core.abi3.so` `8.7 MiB` on disk).
+- **Execution scope:** Monopole Coulomb (`use_nddo=False`), `compute_coulomb_matrix_gpu`, and `.cube` grids run on `CUDA` / `Vulkan` (with automatic CPU fallback). Full NDDO SCF (`use_nddo=True`), optimizations, frequencies, `MOZYME`, `BOMD`, and batch workflows run on CPU SIMD in `v0.2.1` (emitting an explicit `UserWarning` when `use_gpu=True` is combined with `use_nddo=True`).
+
+### E. Known Limits & Open External Checks
+
+- Idealized explicit-hydrogen polypeptides were used for the `SP2` triplicate; large protonated crystallographic globular proteins (`2LZM`, `1AO6` after `pdbfixer`/`obabel`) are not yet benchmarked in this release.
+- `Crambin 1CRN` cold-start `Frame-0 SCF` (`damping=0.5`, `max_iter=100`) ends `conv=false` in both `auto` and `faer` (`|dE|/atom = 0.000e0`, narrow gap `0.09-0.57 eV`).
+- Google Colab `manylinux_2_28` wheel smoke test (`glibc`, `torch`, `py3Dmol`, `verbose=True`, `Ctrl+C`, CUDA GPU) remains pending before PyPI announcement.
+- Native macOS `Metal` backend (`df64` emulation) and VRAM-resident NDDO SCF / BOMD are planned for `v0.3.0+`.
+
+</details>

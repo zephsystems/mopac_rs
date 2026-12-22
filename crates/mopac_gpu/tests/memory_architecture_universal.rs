@@ -3,9 +3,9 @@
 //! Licensed under the Apache License, Version 2.0 (the "License").
 //! Empirically validates that MOPAC_RS dynamically interrogates and adapts to any GPU memory
 //! hierarchy:
-//!  - High-Bandwidth Memory (HBM2, HBM2e, HBM3, HBM3e) in HPC Datacenter nodes (A100, H100, MI300X)
-//!  - Unified Memory Architectures (UMA / LPDDR5X) in APUs and Superchips (Grace Hopper GH200, MI300A, Apple Silicon)
-//!  - Dedicated Desktop/Workstation VRAM (GDDR5, GDDR6, GDDR6X, GDDR7) with and without PCIe Resizable BAR (ReBAR)
+//!  - High-Bandwidth Memory (HBM) in datacenter GPUs
+//!  - Unified Memory Architectures (UMA / LPDDR5X) in APUs and unified-memory SoCs
+//!  - Dedicated workstation VRAM with and without PCIe Resizable BAR (ReBAR)
 
 use mopac_gpu::{
     AtomGpuFP32, BatchMoleculeDescriptor, GpuBatchDeviceMemoryManager, GpuCoulombCalculatorFP32,

@@ -18,13 +18,14 @@ use crate::md::thermostat::{
     compute_kinetic_energy, initialize_velocities, is_linear_geometry,
 };
 use crate::parameters::ParameterModel;
+use crate::properties::apply_model_valence_corrections_and_gradients;
 use crate::properties::mulliken::compute_nddo_atomic_charges;
 use crate::scf::scf_loop::{
     ScfOptions, ScfResult, run_rhf_scf_adaptive_with_nddo_cosmo_and_charge,
     run_rhf_scf_with_options_and_solvation,
 };
 use crate::solvation::{CosmoParams, CosmoState, GbsaParams, GbsaState};
-use crate::types::{MolecularBatch, ScfWorkspace};
+use crate::types::{IterationControl, MolecularBatch, ScfWorkspace};
 use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
 
@@ -452,6 +453,13 @@ fn evaluate_energy_and_gradients<P: DensityPredictor>(
         }
     }
 
+    // PM6/PM7 valence MM corrections (C#C triple-bond and PM6 sp2-nitrogen planarity)
+    total_pot_ev += apply_model_valence_corrections_and_gradients(
+        batch,
+        model.name(),
+        Some(&mut drc_ws.gradients_3d[..natoms]),
+    );
+
     // Smooth harmonic spherical droplet wall (breaks translational invariance -> N_dof = 3N)
     if let Some(wall) = options.spherical_wall {
         let r_drop = wall.radius_angstrom;
@@ -522,11 +530,10 @@ fn record_frame(
     }
 }
 
-/// Run Born-Oppenheimer Molecular Dynamics with an explicit `P: DensityPredictor`
-/// (e.g., [`XlBomdPredictor`] or [`crate::md::ml_guess::LocalNeuralPredictor`])
-/// and a per-snapshot callback for streaming Extended XYZ / CHARMM DCD export.
+/// Run Born-Oppenheimer Molecular Dynamics with an explicit `P: DensityPredictor`,
+/// a per-snapshot callback, and a per-step abort/signal hook, returning `(result, aborted)`.
 #[allow(clippy::too_many_arguments)]
-pub fn run_bomd_with_predictor<P, F>(
+pub fn run_bomd_with_predictor_control<P, F, S>(
     batch: &mut MolecularBatch,
     model: &dyn ParameterModel,
     scf_ws: &mut ScfWorkspace,
@@ -535,10 +542,12 @@ pub fn run_bomd_with_predictor<P, F>(
     predictor: &mut P,
     options: &DrcOptions,
     mut on_frame: F,
-) -> DrcResult
+    mut on_step: S,
+) -> (DrcResult, bool)
 where
     P: DensityPredictor,
-    F: FnMut(&DrcFrame),
+    F: FnMut(&DrcFrame) -> IterationControl,
+    S: FnMut(usize) -> IterationControl,
 {
     let natoms = batch.natoms;
     let dt = options.time_step_fs;
@@ -602,136 +611,219 @@ where
         drc_ws,
         options.record_mulliken_charges,
     );
-    on_frame(&frame0);
+    let mut aborted = on_frame(&frame0) == IterationControl::Abort;
     frames.push(frame0);
 
     let mut max_energy_drift = 0.0f64;
     let mut temp_sum = current_temp;
     let mut temp_sq_sum = current_temp * current_temp;
+    let mut executed_steps = 0usize;
 
     // 3. Main Velocity-Verlet Molecular Dynamics loop
-    for step in 1..=options.total_steps {
-        let current_time = (step as f64) * dt;
-
-        // Step 1: Position update x(t + dt) = x(t) + v(t) * dt + 0.5 * a(t) * dt^2
-        for a in 0..natoms {
-            batch.x[a] += drc_ws.velocities[a][0] * dt + drc_ws.accelerations[a][0] * dt_sq_half;
-            batch.y[a] += drc_ws.velocities[a][1] * dt + drc_ws.accelerations[a][1] * dt_sq_half;
-            batch.z[a] += drc_ws.velocities[a][2] * dt + drc_ws.accelerations[a][2] * dt_sq_half;
-        }
-
-        // Step 2: Evaluate new potential energy and forces at x(t + dt)
-        let (pot_ev, scf_res) = evaluate_energy_and_gradients(
-            batch, model, scf_ws, grad_ws, drc_ws, predictor, options, false,
-        );
-        current_pot_ev = pot_ev;
-        total_scf_iters += scf_res.iterations;
-        step_scf_iters_sum += scf_res.iterations;
-
-        for a in 0..natoms {
-            for c in 0..3 {
-                let f = -drc_ws.gradients_3d[a][c];
-                drc_ws.forces[a][c] = f;
-                drc_ws.accelerations_new[a][c] =
-                    f * drc_ws.inv_masses[a] * EV_ANGSTROM_AMU_TO_ACCEL;
+    if !aborted {
+        for step in 1..=options.total_steps {
+            if on_step(step) == IterationControl::Abort {
+                aborted = true;
+                break;
             }
-        }
+            let current_time = (step as f64) * dt;
 
-        // Step 3: Velocity update v(t + dt) = v(t) + 0.5 * [a(t) + a(t + dt)] * dt
-        for a in 0..natoms {
-            for c in 0..3 {
-                drc_ws.velocities[a][c] +=
-                    half_dt * (drc_ws.accelerations[a][c] + drc_ws.accelerations_new[a][c]);
-                drc_ws.accelerations[a][c] = drc_ws.accelerations_new[a][c];
+            // Step 1: Position update x(t + dt) = x(t) + v(t) * dt + 0.5 * a(t) * dt^2
+            for a in 0..natoms {
+                batch.x[a] +=
+                    drc_ws.velocities[a][0] * dt + drc_ws.accelerations[a][0] * dt_sq_half;
+                batch.y[a] +=
+                    drc_ws.velocities[a][1] * dt + drc_ws.accelerations[a][1] * dt_sq_half;
+                batch.z[a] +=
+                    drc_ws.velocities[a][2] * dt + drc_ws.accelerations[a][2] * dt_sq_half;
             }
-        }
 
-        // Step 4: Optional Thermostat for NVT ensembles
-        match options.ensemble {
-            DrcEnsemble::Nve => {}
-            DrcEnsemble::Nvt => {
-                apply_berendsen_thermostat(
-                    drc_ws,
-                    natoms,
-                    n_dof,
-                    options.target_temperature_k,
-                    dt,
-                    options.berendsen_tau_fs,
-                );
-            }
-            DrcEnsemble::NvtCsvr { tau_fs, .. } => {
-                if let Some(ref mut rng) = csvr_rng {
-                    apply_csvr_thermostat(
-                        drc_ws,
-                        natoms,
-                        n_dof_usize,
-                        options.target_temperature_k,
-                        dt,
-                        tau_fs,
-                        rng,
-                    );
+            // Step 2: Evaluate new potential energy and forces at x(t + dt)
+            let (pot_ev, scf_res) = evaluate_energy_and_gradients(
+                batch, model, scf_ws, grad_ws, drc_ws, predictor, options, false,
+            );
+            current_pot_ev = pot_ev;
+            total_scf_iters += scf_res.iterations;
+            step_scf_iters_sum += scf_res.iterations;
+
+            for a in 0..natoms {
+                for c in 0..3 {
+                    let f = -drc_ws.gradients_3d[a][c];
+                    drc_ws.forces[a][c] = f;
+                    drc_ws.accelerations_new[a][c] =
+                        f * drc_ws.inv_masses[a] * EV_ANGSTROM_AMU_TO_ACCEL;
                 }
             }
-        }
 
-        current_kin_ev = compute_kinetic_energy(drc_ws, natoms);
-        current_temp = (2.0 * current_kin_ev) / (n_dof * BOLTZMANN_EV_K);
-        let current_tot = current_pot_ev + current_kin_ev;
+            // Step 3: Velocity update v(t + dt) = v(t) + 0.5 * [a(t) + a(t + dt)] * dt
+            for a in 0..natoms {
+                for c in 0..3 {
+                    drc_ws.velocities[a][c] +=
+                        half_dt * (drc_ws.accelerations[a][c] + drc_ws.accelerations_new[a][c]);
+                    drc_ws.accelerations[a][c] = drc_ws.accelerations_new[a][c];
+                }
+            }
 
-        let drift = (current_tot - initial_total_energy).abs();
-        if drift > max_energy_drift {
-            max_energy_drift = drift;
-        }
-        temp_sum += current_temp;
-        temp_sq_sum += current_temp * current_temp;
+            // Step 4: Optional Thermostat for NVT ensembles
+            match options.ensemble {
+                DrcEnsemble::Nve => {}
+                DrcEnsemble::Nvt => {
+                    apply_berendsen_thermostat(
+                        drc_ws,
+                        natoms,
+                        n_dof,
+                        options.target_temperature_k,
+                        dt,
+                        options.berendsen_tau_fs,
+                    );
+                }
+                DrcEnsemble::NvtCsvr { tau_fs, .. } => {
+                    if let Some(ref mut rng) = csvr_rng {
+                        apply_csvr_thermostat(
+                            drc_ws,
+                            natoms,
+                            n_dof_usize,
+                            options.target_temperature_k,
+                            dt,
+                            tau_fs,
+                            rng,
+                        );
+                    }
+                }
+            }
 
-        // Record frame if interval matches or final step
-        if step % options.recording_interval.max(1) == 0 || step == options.total_steps {
-            let frame = record_frame(
-                step,
-                current_time,
-                current_pot_ev,
-                current_kin_ev,
-                current_temp,
-                scf_res.iterations,
-                batch,
-                drc_ws,
-                options.record_mulliken_charges,
-            );
-            on_frame(&frame);
-            frames.push(frame);
+            current_kin_ev = compute_kinetic_energy(drc_ws, natoms);
+            current_temp = (2.0 * current_kin_ev) / (n_dof * BOLTZMANN_EV_K);
+            let current_tot = current_pot_ev + current_kin_ev;
+
+            let drift = (current_tot - initial_total_energy).abs();
+            if drift > max_energy_drift {
+                max_energy_drift = drift;
+            }
+            temp_sum += current_temp;
+            temp_sq_sum += current_temp * current_temp;
+            executed_steps = step;
+
+            // Record frame if interval matches or final step
+            if step % options.recording_interval.max(1) == 0 || step == options.total_steps {
+                let frame = record_frame(
+                    step,
+                    current_time,
+                    current_pot_ev,
+                    current_kin_ev,
+                    current_temp,
+                    scf_res.iterations,
+                    batch,
+                    drc_ws,
+                    options.record_mulliken_charges,
+                );
+                let ctrl = on_frame(&frame);
+                frames.push(frame);
+                if ctrl == IterationControl::Abort {
+                    aborted = true;
+                    break;
+                }
+            }
         }
     }
 
     let final_tot = current_pot_ev + current_kin_ev;
-    let total_time_ps = (options.total_steps as f64 * dt) / 1000.0;
+    let total_time_ps = (executed_steps as f64 * dt) / 1000.0;
     let energy_drift_per_ps = if total_time_ps > 1e-12 {
         (final_tot - initial_total_energy).abs() / total_time_ps
     } else {
         0.0
     };
-    let n_samples = (options.total_steps + 1) as f64;
+    let n_samples = (executed_steps + 1) as f64;
     let avg_temp = temp_sum / n_samples;
     let temp_var = (temp_sq_sum / n_samples - avg_temp * avg_temp).max(0.0);
-    let mean_scf_iters = if options.total_steps > 0 {
-        step_scf_iters_sum as f64 / options.total_steps as f64
+    let mean_scf_iters = if executed_steps > 0 {
+        step_scf_iters_sum as f64 / executed_steps as f64
     } else {
         initial_scf.iterations as f64
     };
     let com_p = compute_com_momentum_norm(drc_ws, natoms);
 
-    DrcResult {
-        frames,
-        initial_energy_ev: initial_total_energy,
-        final_energy_ev: final_tot,
-        energy_drift_ev_per_ps: energy_drift_per_ps,
-        max_energy_drift_ev: max_energy_drift,
-        average_temperature_k: avg_temp,
-        temperature_std_dev_k: temp_var.sqrt(),
-        total_scf_iterations: total_scf_iters,
-        mean_scf_iterations: mean_scf_iters,
-        final_com_momentum_norm: com_p,
-    }
+    (
+        DrcResult {
+            frames,
+            initial_energy_ev: initial_total_energy,
+            final_energy_ev: final_tot,
+            energy_drift_ev_per_ps: energy_drift_per_ps,
+            max_energy_drift_ev: max_energy_drift,
+            average_temperature_k: avg_temp,
+            temperature_std_dev_k: temp_var.sqrt(),
+            total_scf_iterations: total_scf_iters,
+            mean_scf_iterations: mean_scf_iters,
+            final_com_momentum_norm: com_p,
+        },
+        aborted,
+    )
+}
+
+/// Run Born-Oppenheimer Molecular Dynamics with an explicit `P: DensityPredictor`
+/// (e.g., [`XlBomdPredictor`] or [`crate::md::ml_guess::LocalNeuralPredictor`])
+/// and a per-snapshot callback for streaming Extended XYZ / CHARMM DCD export.
+#[allow(clippy::too_many_arguments)]
+pub fn run_bomd_with_predictor<P, F>(
+    batch: &mut MolecularBatch,
+    model: &dyn ParameterModel,
+    scf_ws: &mut ScfWorkspace,
+    grad_ws: &mut GradientWorkspace,
+    drc_ws: &mut DrcWorkspace,
+    predictor: &mut P,
+    options: &DrcOptions,
+    mut on_frame: F,
+) -> DrcResult
+where
+    P: DensityPredictor,
+    F: FnMut(&DrcFrame),
+{
+    run_bomd_with_predictor_control(
+        batch,
+        model,
+        scf_ws,
+        grad_ws,
+        drc_ws,
+        predictor,
+        options,
+        |frame| {
+            on_frame(frame);
+            IterationControl::Continue
+        },
+        |_| IterationControl::Continue,
+    )
+    .0
+}
+
+/// Run BOMD trajectory propagation with the default [`XlBomdPredictor`] and abort/progress control.
+#[allow(clippy::too_many_arguments)]
+pub fn run_bomd_with_control<F, S>(
+    batch: &mut MolecularBatch,
+    model: &dyn ParameterModel,
+    scf_ws: &mut ScfWorkspace,
+    grad_ws: &mut GradientWorkspace,
+    drc_ws: &mut DrcWorkspace,
+    options: &DrcOptions,
+    on_frame: F,
+    on_step: S,
+) -> (DrcResult, bool)
+where
+    F: FnMut(&DrcFrame) -> IterationControl,
+    S: FnMut(usize) -> IterationControl,
+{
+    let mut predictor = XlBomdPredictor::new(options.density_extrapolation, batch.norbs);
+    run_bomd_with_predictor_control(
+        batch,
+        model,
+        scf_ws,
+        grad_ws,
+        drc_ws,
+        &mut predictor,
+        options,
+        on_frame,
+        on_step,
+    )
 }
 
 /// Run BOMD trajectory propagation with the default [`XlBomdPredictor`] and a streaming callback.

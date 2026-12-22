@@ -1,0 +1,130 @@
+{
+  "metadata": {
+    "version": "0.2.1",
+    "versorc_math_version": "0.2.2",
+    "date": "2026-12-21",
+    "threads": 8,
+    "thermal_sensor": "k10temp Tctl",
+    "bomd_peak_temp_c": 54.2,
+    "sp2_peak_temp_c": 63.0,
+    "notes": "Fresh measurements use true Grimme D3-zero + H4 + H-H + N sp2 corrections and versorc-math 0.2.2 from crates.io. Historical reference entries are labeled with their original date."
+  },
+  "oxytocin_1ps": {
+    "atoms": 136,
+    "orbitals": 353,
+    "steps": 2000,
+    "timestep_fs": 0.5,
+    "wall_time_s": 121.4,
+    "median_ms_per_step": 59.76,
+    "mean_ms_per_step": 60.7,
+    "min_ms_per_step": 57.87,
+    "p95_ms_per_step": 66.45,
+    "mean_scf_iters": 3.069,
+    "temp_mean_k": 296.67,
+    "temp_std_k": 21.83,
+    "disulfide_mean_a": 2.0707,
+    "disulfide_std_a": 0.0299,
+    "dq_s1_e": 0.4819,
+    "dq_s6_e": 0.3216,
+    "tctl_start_c": 44.6,
+    "tctl_end_c": 45.6,
+    "avg_cpu_mhz": 3019,
+    "thermal_pauses": 0,
+    "historical_references": {
+      "baseline_v2_cosmo_median_ms": 220.75,
+      "baseline_v2_cosmo_date": "2026-12-09",
+      "xtb_v680_gfn2_alpb_ms": 87.59,
+      "xtb_v680_date": "2026-12-09"
+    }
+  },
+  "oxytocin_steady_profile_ms": {
+    "total_at_3_09_scf": 50.91,
+    "scf_3_09_iters": 35.636,
+    "pairs_and_hcore": 7.283,
+    "cl3rotor_dcart": 4.626,
+    "d3zero_h4_hh_nsp2": 2.475,
+    "alpb_grad": 0.464,
+    "alpb_init": 0.427,
+    "legacy_d3bj_h4_hh": 2.505
+  },
+  "oxytocin_nve_200steps_drift_mev_per_atom": {
+    "vacuum_d3zero": 0.0732,
+    "alpb_d3zero": 0.3868,
+    "alpb_d3bj_legacy": 0.388
+  },
+  "asp_his_300fs": {
+    "atoms": 54,
+    "orbitals": 138,
+    "steps": 600,
+    "wall_time_s": 9.71,
+    "ms_per_step": 16.18,
+    "mean_scf_iters": 6.75,
+    "crossover_time_fs": 9.0,
+    "wiberg_nh_start": 0.7265,
+    "wiberg_nh_end": 0.0064,
+    "wiberg_od2h_start": 0.104,
+    "wiberg_od2h_end": 0.8462
+  },
+  "sp2_scaling_curve": [
+    {
+      "label": "Ala_4",
+      "stage": "S1",
+      "atoms": 43,
+      "orbitals": 106,
+      "faer_solver_ms": 1.774,
+      "sp2_1e8_solver_ms": 3.257,
+      "sp2_1e9_solver_ms": 3.009,
+      "faer_scf_ms": 37.97
+    },
+    {
+      "label": "Ala_12",
+      "stage": "S2",
+      "atoms": 123,
+      "orbitals": 306,
+      "faer_solver_ms": 8.506,
+      "sp2_1e8_solver_ms": 32.4,
+      "sp2_1e9_solver_ms": 37.984,
+      "faer_scf_ms": 192.08
+    },
+    {
+      "label": "Ala_35",
+      "stage": "S3",
+      "atoms": 353,
+      "orbitals": 881,
+      "faer_solver_ms": 89.851,
+      "sp2_1e8_solver_ms": 209.477,
+      "sp2_1e9_solver_ms": 208.602,
+      "faer_scf_ms": 1808.11
+    },
+    {
+      "label": "Ala_90",
+      "stage": "S4",
+      "atoms": 903,
+      "orbitals": 2256,
+      "scf_iters": 14,
+      "faer_scf_ms": 17198.5,
+      "faer_solver_ms": 909.8,
+      "sp2_1e8_scf_ms": 10067.2,
+      "sp2_1e8_solver_ms": 430.2,
+      "sp2_1e8_de_kcal_per_atom": 5.827e-10,
+      "sp2_1e9_scf_ms": 11659.7,
+      "sp2_1e9_solver_ms": 554.6,
+      "sp2_1e9_de_kcal_per_atom": 1.546e-10
+    },
+    {
+      "label": "Ala_180",
+      "stage": "S5",
+      "atoms": 1803,
+      "orbitals": 4506,
+      "scf_iters": 14,
+      "faer_scf_ms": 199084.0,
+      "faer_solver_ms": 11463.1,
+      "sp2_1e8_scf_ms": 38945.5,
+      "sp2_1e8_solver_ms": 873.1,
+      "sp2_1e8_de_kcal_per_atom": 1.155e-09,
+      "sp2_1e9_scf_ms": 39415.2,
+      "sp2_1e9_solver_ms": 1195.2,
+      "sp2_1e9_de_kcal_per_atom": 1.429e-10
+    }
+  ]
+}

@@ -15,8 +15,13 @@ use mopac_core::corrections::{
     DispersionModel, H4Parameters, compute_dispersion_energy, compute_h4_energy,
     compute_hh_repulsion_energy_and_gradients,
 };
+use mopac_core::export::{
+    DcdWriter, ExtendedXyzWriter, export_molstar_pdb, export_mvs_trajectory_scene,
+};
+use mopac_core::geometry::io::load_structure_file;
 use mopac_core::geometry::zmatrix::{ZMatrixAtom, zmatrix_to_cartesian};
 use mopac_core::gradients::GradientWorkspace;
+use mopac_core::md::{DensityExtrapolation, SphericalWall, run_bomd_with_callback};
 use mopac_core::mozyme::{MozymeOptions, run_mozyme_scf};
 use mopac_core::opt::{
     EigenvectorFollowingWorkspace, HessianUpdateScheme, OptimizationOptions,
@@ -37,18 +42,17 @@ use mopac_core::properties::{
 };
 use mopac_core::reactions::{
     DrcEnsemble, DrcOptions, DrcWorkspace, InitialVelocities, IrcDirection, IrcOptions,
-    IrcWorkspace, run_dynamic_reaction_coordinate, trace_intrinsic_reaction_coordinate,
+    IrcWorkspace, trace_intrinsic_reaction_coordinate,
 };
 use mopac_core::scf::scf_loop::{
     ScfOptions, ScfResult, run_rhf_scf_adaptive_with_nddo,
-    run_rhf_scf_adaptive_with_nddo_cosmo_and_charge,
+    run_rhf_scf_adaptive_with_nddo_cosmo_and_charge, run_rhf_scf_with_options,
 };
 use mopac_core::scf::uhf_loop::{UhfOptions, UhfWorkspace, run_uhf_scf_with_options};
-use mopac_core::solvation::{CosmoCavity, CosmoParams};
+use mopac_core::solvation::{ALPB_ALPHA_DEFAULT, CosmoCavity, CosmoParams, GbsaParams};
 use mopac_core::types::{AlignedMatrix, MolecularBatch, ScfWorkspace};
 use mopac_core::vibrations::{HessianOptions, compute_hessian_and_frequencies};
-use mopac_gpu::coulomb_fp32::GpuCoulombCalculatorFP32;
-use mopac_gpu::{GpuCoulombCalculator, VulkanContext};
+use mopac_gpu::{UniversalCoulombCalculator, UniversalCoulombCalculatorFP32, UniversalGpuContext};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -62,8 +66,9 @@ use std::time::Instant;
     about = "MOPAC_RS: Modern Data-Oriented Semi-Empirical Quantum Chemistry Engine"
 )]
 struct Cli {
-    /// Input file path (.mop)
-    input: PathBuf,
+    /// Input structure file path (.mop, .pdb, .ent, .xyz, .extxyz)
+    #[arg(required_unless_present = "tree")]
+    input: Option<PathBuf>,
 
     /// Force calculation mode (1SCF or OPT)
     #[arg(short, long)]
@@ -96,6 +101,102 @@ struct Cli {
     /// Enable Dynamic Reaction Coordinate (DRC) molecular dynamics (Velocity-Verlet)
     #[arg(long)]
     drc: bool,
+
+    /// Enable Born-Oppenheimer Molecular Dynamics (BOMD; defaults to NVT-CSVR + Subspace(3))
+    #[arg(long)]
+    bomd: bool,
+
+    /// Number of BOMD/DRC integration steps (default: 500)
+    #[arg(long)]
+    steps: Option<usize>,
+
+    /// BOMD/DRC integration time step in femtoseconds (default: 0.5 fs)
+    #[arg(long)]
+    dt: Option<f64>,
+
+    /// Thermodynamic ensemble for BOMD/DRC: nve, nvt (Berendsen), or nvt-csvr (Bussi canonical)
+    #[arg(long)]
+    ensemble: Option<String>,
+
+    /// Target temperature in Kelvin for NVT / Maxwell-Boltzmann velocities (default: 300.0 for --bomd, 298.15 for --drc)
+    #[arg(long)]
+    temp: Option<f64>,
+
+    /// Thermostat coupling time constant tau in femtoseconds (default: 20.0 for nvt-csvr, 100.0 for nvt)
+    #[arg(long)]
+    tau: Option<f64>,
+
+    /// Deterministic 64-bit ChaCha8Rng seed for CSVR thermostat and Maxwell-Boltzmann velocities (default: 42)
+    #[arg(long)]
+    seed: Option<u64>,
+
+    /// Initial velocity distribution: zero or mb (Maxwell-Boltzmann)
+    #[arg(long = "init-vel")]
+    init_vel: Option<String>,
+
+    /// SCF density extrapolation for BOMD: none, warm, xl-k3, xl-k5, subspace:N, poly:N
+    #[arg(long)]
+    extrap: Option<String>,
+
+    /// Trajectory frame recording stride in MD steps (default: 1 for --bomd, 10 for --drc)
+    #[arg(long = "record-every")]
+    record_every: Option<usize>,
+
+    /// SCF energy convergence tolerance in eV for BOMD (default: 1e-8)
+    #[arg(long = "scf-etol")]
+    scf_etol: Option<f64>,
+
+    /// SCF density convergence tolerance for BOMD (default: 1e-5 for --bomd, 1e-7 for --drc)
+    #[arg(long = "scf-dtol")]
+    scf_dtol: Option<f64>,
+
+    /// Optional harmonic spherical droplet confining wall radius in Angstroms
+    #[arg(long = "wall-radius")]
+    wall_radius: Option<f64>,
+
+    /// Harmonic spherical wall force constant in eV/A^2 (default: 1.0)
+    #[arg(long = "wall-k")]
+    wall_k: Option<f64>,
+
+    /// Enable smooth radial ALPB implicit solvation (uses --eps dielectric, default 78.4 water)
+    #[arg(long)]
+    alpb: bool,
+
+    /// Enable pure OBC-II Generalized Born implicit solvation (uses --eps dielectric, default 78.4)
+    #[arg(long)]
+    gb: bool,
+
+    /// Orbital threshold for automatic O(N) block-sparse SP2 SCF purification under --features versor (default: 1500)
+    #[arg(long = "sp2-crossover")]
+    sp2_crossover: Option<usize>,
+
+    /// Block Frobenius-norm pruning tolerance for BCSR SP2 purification (default: 1e-8)
+    #[arg(long = "sp2-tol")]
+    sp2_tol: Option<f64>,
+
+    /// Write streaming CHARMM v24 binary DCD trajectory during BOMD/DRC
+    #[arg(long)]
+    dcd: Option<PathBuf>,
+
+    /// Write streaming Extended XYZ trajectory (with Mulliken charges) during BOMD/DRC
+    #[arg(long)]
+    extxyz: Option<PathBuf>,
+
+    /// Write initial topology PDB file (preserves residue metadata when input is .pdb)
+    #[arg(long = "pdb-out")]
+    pdb_out: Option<PathBuf>,
+
+    /// Write MolViewSpec v1.8 scene (.mvs) binding topology PDB + DCD trajectory for Mol*
+    #[arg(long)]
+    mvs: Option<PathBuf>,
+
+    /// Comma-separated active-site residues to highlight/focus in Mol* MVS (e.g. --focus B:1,B:6)
+    #[arg(long)]
+    focus: Option<String>,
+
+    /// Backbone cartoon opacity in Mol* MVS scene (default: 0.30)
+    #[arg(long = "backbone-opacity")]
+    backbone_opacity: Option<f64>,
 
     /// Enable Cartesian Hessian, mass-weighting and normal mode vibrational analysis
     #[arg(long)]
@@ -145,7 +246,7 @@ struct Cli {
     #[arg(long, alias = "mult")]
     multiplicity: Option<usize>,
 
-    /// Enable Vulkan GPU compute acceleration
+    /// Enable universal GPU compute acceleration (CUDA or Vulkan)
     #[arg(long)]
     gpu: bool,
 
@@ -204,6 +305,38 @@ struct Cli {
     /// Calculate AM1-BCC partial atomic charges with bond charge corrections
     #[arg(long = "bcc", alias = "am1-bcc")]
     bcc: bool,
+
+    /// Print the static capability tree of supported methods, workflows, and exporters and exit
+    #[arg(long)]
+    tree: bool,
+}
+
+fn print_method_tree() {
+    println!(
+        "\
+mopac CLI & mopac_py v{} Method & Capability Tree
+├── Semiempirical Hamiltonians & Corrections
+│   ├── PM7 (default biomolecular / D3H4), PM6, PM6-D3H4, PM3, AM1, RM1, MNDO
+│   ├── Non-covalent: --disp (d3-bj | d3-zero | pm6-dh+ | pm7), --d3h4 (H4 + H-H repulsion)
+│   ├── Solvation: COSMO (--eps), ALPB (--alpb), GB/SA
+│   └── Environment: QM/MM external_charges (Python API), --pbc / --solrot
+├── Structure Formats & Bridges
+│   ├── CLI inputs: .mop, .pdb, .ent, .xyz, .extxyz
+│   └── Python mopac_py.io: from_smiles, from_rdkit, to_rdkit, from_pdb, fetch_pdb, from_biopython, from_ase, to_sdf
+├── Core Quantum Workflows
+│   ├── SCF / Gradient (--1scf), L-BFGS Geometry Opt (--opt), Frequencies & Thermo (FORCE)
+│   ├── O(N) Linear-Scaling MOZYME (--mozyme, charge + parity guards) & AM1-BCC (--bcc)
+│   ├── XL-BOMD / DRC (--bomd, --drc, --dcd, --extxyz, --mvs), TS / IRC / SADDLE
+│   └── Excited States & Solid State: MECI, UV-Vis (--uv-vis), Polarizability (--static), PBC Bands
+├── Batch, ML & Visualization
+│   ├── Rayon molecule-parallel calculate_batch / optimize_batch (Pandas, Polars, PyTorch, PyG)
+│   ├── Gaussian .cube volumetric orbitals/density & Mol* PDB / mmCIF / MolViewSpec (.mvs)
+│   └── Stateful Python API: mopac_py.Molecule (System), catalog(), system_info(), plot()
+└── Hardware Backends
+    ├── CPU SIMD (AVX2 / FMA / AVX-512 / NEON via faer + Rayon)
+    └── Universal GPU: CUDA PTX/NVRTC + Vulkan SPIR-V (--gpu; automatic CPU fallback notice)",
+        env!("CARGO_PKG_VERSION")
+    );
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -263,6 +396,7 @@ struct ParsedInput {
     translation_vectors: Vec<[f64; 3]>,
     mers: Option<[usize; 3]>,
     k_grid: Option<[usize; 3]>,
+    source_pdb: Option<String>,
 }
 
 fn parse_grid_dim(s: &str) -> Option<[usize; 3]> {
@@ -550,7 +684,7 @@ fn parse_mopac_input(content: &str) -> io::Result<ParsedInput> {
             is_fp32 = true;
         } else if u == "PM6-D3H4" || u == "D3H4" {
             method = Some("PM6".to_string());
-            dispersion = Some(DispersionModel::Pm6DhPlus);
+            dispersion = Some(DispersionModel::D3Zero);
             use_h4 = true;
             use_hh = true;
         } else if u == "PM6-DH+" || u == "PM6-DH2" || u == "DH+" {
@@ -863,7 +997,164 @@ fn parse_mopac_input(content: &str) -> io::Result<ParsedInput> {
         translation_vectors,
         mers,
         k_grid,
+        source_pdb: None,
     })
+}
+
+fn parse_input_file(path: &Path) -> io::Result<ParsedInput> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    match ext.as_deref() {
+        Some("pdb") | Some("ent") | Some("xyz") | Some("extxyz") | Some("trj") => {
+            let loaded = load_structure_file(path)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let atoms = loaded
+                .atoms
+                .iter()
+                .map(|a| ParsedAtom {
+                    symbol: a.symbol.clone(),
+                    z: a.atomic_number,
+                    x: a.coords[0],
+                    y: a.coords[1],
+                    z_coord: a.coords[2],
+                    opt_x: true,
+                    opt_y: true,
+                    opt_z: true,
+                })
+                .collect();
+            Ok(ParsedInput {
+                keywords: Vec::new(),
+                title: if loaded.title.is_empty() {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("structure")
+                        .to_string()
+                } else {
+                    loaded.title
+                },
+                comment: format!("Loaded from {}", path.display()),
+                atoms,
+                is_opt_requested: false,
+                is_ts_requested: false,
+                is_irc_requested: false,
+                is_drc_requested: false,
+                is_force_requested: false,
+                is_gpu_requested: false,
+                is_fp32_requested: false,
+                is_mozyme_requested: false,
+                is_uhf_requested: false,
+                multiplicity: None,
+                charge: None,
+                method: Some("PM6".to_string()),
+                is_nddo_requested: true,
+                is_monopole_requested: false,
+                is_dipole_requested: false,
+                is_bonds_requested: false,
+                is_mullik_requested: false,
+                is_bcc_requested: false,
+                is_meci_requested: false,
+                ci_active_orbitals: None,
+                is_uv_vis_requested: false,
+                is_static_requested: false,
+                eps: None,
+                dispersion: None,
+                use_h4: false,
+                use_hh: false,
+                translation_vectors: Vec::new(),
+                mers: None,
+                k_grid: None,
+                source_pdb: loaded.source_pdb,
+            })
+        }
+        _ => {
+            let content = fs::read_to_string(path)?;
+            parse_mopac_input(&content)
+        }
+    }
+}
+
+fn parse_density_extrapolation(spec: &str) -> Result<DensityExtrapolation, String> {
+    let lower = spec.trim().to_ascii_lowercase();
+    if lower == "none" || lower == "cold" {
+        return Ok(DensityExtrapolation::None);
+    }
+    if lower == "warm" || lower == "warm-start" || lower == "warmstart" {
+        return Ok(DensityExtrapolation::WarmStart);
+    }
+    if lower == "xl-k3" || lower == "xlk3" || lower == "k3" {
+        return Ok(DensityExtrapolation::XlBomdK3);
+    }
+    if lower == "xl-k5" || lower == "xlk5" || lower == "k5" {
+        return Ok(DensityExtrapolation::XlBomdK5);
+    }
+    if let Some(rest) = lower
+        .strip_prefix("subspace:")
+        .or_else(|| lower.strip_prefix("subspace"))
+    {
+        let order = if rest.is_empty() {
+            3
+        } else {
+            rest.parse::<usize>()
+                .map_err(|_| format!("Invalid subspace order in '{}'", spec))?
+        };
+        return Ok(DensityExtrapolation::Subspace {
+            order: order.max(1),
+        });
+    }
+    if let Some(rest) = lower
+        .strip_prefix("poly:")
+        .or_else(|| lower.strip_prefix("polynomial:"))
+    {
+        let order = rest
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid polynomial order in '{}'", spec))?;
+        return Ok(DensityExtrapolation::Polynomial {
+            order: order.clamp(1, 5),
+        });
+    }
+    Err(format!(
+        "Unknown extrapolation mode '{}'. Supported: none, warm, xl-k3, xl-k5, subspace:N, poly:N",
+        spec
+    ))
+}
+
+fn parse_focus_residues(spec: &str) -> Result<Vec<(String, i32)>, String> {
+    let mut out = Vec::new();
+    for token in spec.split(',') {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (chain, seq_str) = trimmed.split_once(':').ok_or_else(|| {
+            format!(
+                "Invalid --focus residue '{}': expected CHAIN:RESID (e.g. B:1,B:6)",
+                trimmed
+            )
+        })?;
+        let seq: i32 = seq_str.trim().parse().map_err(|_| {
+            format!(
+                "Invalid residue sequence number '{}' in --focus '{}'",
+                seq_str, trimmed
+            )
+        })?;
+        out.push((chain.trim().to_string(), seq));
+    }
+    Ok(out)
+}
+
+fn relative_url_for_mvs(mvs_path: &Path, target_path: &Path) -> String {
+    let mvs_dir = mvs_path.parent().unwrap_or_else(|| Path::new("."));
+    if let Ok(rel) = target_path.strip_prefix(mvs_dir) {
+        rel.to_string_lossy().replace('\\', "/")
+    } else {
+        target_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target_path.to_string_lossy().into_owned())
+    }
 }
 
 fn build_batch(atoms: &[ParsedAtom], model: &dyn ParameterModel) -> MolecularBatch {
@@ -950,6 +1241,10 @@ fn compute_wavefunction_properties(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if cli.tree {
+        print_method_tree();
+        return Ok(());
+    }
     let start_time = Instant::now();
 
     if let Some(nthr) = cli.threads {
@@ -958,25 +1253,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build_global();
     }
 
-    let input_path = &cli.input;
-    let content = fs::read_to_string(input_path)?;
-    let parsed = parse_mopac_input(&content)?;
+    let input_path = cli
+        .input
+        .as_ref()
+        .ok_or("Missing input file path (or pass --tree to inspect capabilities)")?;
+    let parsed = parse_input_file(input_path)?;
 
-    let input_stem = input_path.file_stem().unwrap().to_str().unwrap();
+    let input_stem = input_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mopac_job");
     let parent_dir = input_path.parent().unwrap_or_else(|| Path::new("."));
 
     let out_file = cli
         .output
+        .clone()
         .unwrap_or_else(|| parent_dir.join(format!("{}.out", input_stem)));
     let arc_file = cli
         .arc
+        .clone()
         .unwrap_or_else(|| parent_dir.join(format!("{}.arc", input_stem)));
 
     let use_gpu = cli.gpu || parsed.is_gpu_requested;
     let use_fp32 = cli.fp32 || parsed.is_fp32_requested;
     let is_mozyme = cli.mozyme || parsed.is_mozyme_requested;
     let is_irc = (cli.irc || parsed.is_irc_requested) && !cli.one_scf && !is_mozyme;
-    let is_drc = (cli.drc || parsed.is_drc_requested) && !cli.one_scf && !is_irc && !is_mozyme;
+    let is_bomd = cli.bomd && !cli.one_scf && !is_irc && !is_mozyme;
+    let is_drc =
+        (is_bomd || cli.drc || parsed.is_drc_requested) && !cli.one_scf && !is_irc && !is_mozyme;
     let is_ts =
         (cli.ts || parsed.is_ts_requested) && !cli.one_scf && !is_irc && !is_drc && !is_mozyme;
     let is_opt = (cli.opt || parsed.is_opt_requested)
@@ -992,9 +1296,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| "AM1".to_string())
         .to_uppercase();
 
+    let disp_key = cli.disp.as_deref().map(str::to_ascii_lowercase);
+    let composite = cli.d3h4
+        || matches!(method_name.as_str(), "PM6-D3H4" | "D3H4")
+        || matches!(disp_key.as_deref(), Some("pm6-d3h4" | "d3h4"));
+    let disp_model = match disp_key.as_deref() {
+        Some("none" | "off") => None,
+        Some("d3" | "d3bj" | "d3-bj" | "pm6-d3" | "am1-d3") => Some(DispersionModel::D3Bj),
+        Some("d3-zero") => Some(DispersionModel::D3Zero),
+        Some("pm6-dh+" | "pm6-dh2" | "dh+") => Some(DispersionModel::Pm6DhPlus),
+        Some("pm7") => Some(DispersionModel::Pm7),
+        _ if composite => Some(DispersionModel::D3Zero),
+        _ if method_name == "PM7" => Some(DispersionModel::Pm7),
+        _ => parsed.dispersion,
+    };
+    let use_h4 = composite || parsed.use_h4;
+    let use_hh = composite || parsed.use_hh;
     let model: Box<dyn ParameterModel> = match method_name.as_str() {
         "PM7" => Box::new(Pm7Model),
-        "PM6" => Box::new(Pm6Model),
+        "PM6" | "PM6-D3H4" | "D3H4" => Box::new(Pm6Model),
         "PM3" => Box::new(Pm3Model),
         "RM1" => Box::new(Rm1Model),
         "MNDO" => Box::new(MndoModel),
@@ -1030,6 +1350,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "MOZYME Linear-Scaling Localized Orbitals (O(N))"
         } else if is_irc {
             "Intrinsic Reaction Coordinate (IRC) Path Tracing"
+        } else if is_bomd {
+            "Born-Oppenheimer Molecular Dynamics (BOMD)"
         } else if is_drc {
             "Dynamic Reaction Coordinate (DRC) Molecular Dynamics"
         } else if is_ts {
@@ -1043,9 +1365,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         " Compute Backend       : {}",
         if use_gpu && !use_nddo {
-            format!("Vulkan GPU ({})", if use_fp32 { "FP32" } else { "FP64" })
+            format!("Universal GPU ({})", if use_fp32 { "FP32" } else { "FP64" })
         } else if use_gpu && use_nddo {
-            "CPU NDDO (Vulkan GPU initialized for diagnostics/monopole)".to_string()
+            "CPU NDDO (Universal GPU initialized for diagnostics/monopole)".to_string()
         } else {
             "CPU".to_string()
         }
@@ -1266,17 +1588,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cutoff_distance: 8.5,
             damping: 1.0,
             verbose: false,
-        };
-
-        let disp_key = cli.disp.as_deref().map(|s| s.to_ascii_lowercase());
-        let disp_model = match disp_key.as_deref() {
-            Some("none") | Some("off") => None,
-            Some("d3") | Some("d3bj") | Some("d3-bj") | Some("pm6-d3") | Some("am1-d3") => {
-                Some(DispersionModel::D3Bj)
-            }
-            Some("pm6-dh+") | Some("pm6-dh2") | Some("dh+") => Some(DispersionModel::Pm6DhPlus),
-            Some("pm7") => Some(DispersionModel::Pm7),
-            _ => parsed.dispersion,
+            ..Default::default()
         };
 
         let mozyme_res = run_mozyme_scf(&batch, model.as_ref(), disp_model, &mozyme_opts);
@@ -1442,26 +1754,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut ws = ScfWorkspace::allocate(batch.norbs);
 
-    // If GPU is requested, verify Vulkan context and evaluate monopole Coulomb on GPU when monopole mode is active
+    // If GPU is requested, initialize universal GPU context (CUDA or Vulkan) and evaluate monopole Coulomb when monopole mode is active
     if use_gpu {
-        match VulkanContext::new() {
+        match UniversalGpuContext::new_auto() {
             Ok(c) => {
                 let ctx = Arc::new(c);
-                let mem_gb = (ctx.device_info.memory_info.total_device_memory as f64)
-                    / (1024.0 * 1024.0 * 1024.0);
+                let mem_gb =
+                    (ctx.capabilities.total_vram_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
                 println!(
-                    " [Vulkan GPU] Device: {} (Architecture: {}, VRAM/HBM: {:.2} GB, Float64: {})",
-                    ctx.device_info.device_name,
-                    ctx.device_info.memory_info.architecture,
+                    " [{} GPU] Device: {} (Memory: {}, VRAM/HBM: {:.2} GB, Float64: {})",
+                    ctx.backend_name(),
+                    ctx.capabilities.device_name,
+                    ctx.capabilities.memory_tier,
                     mem_gb,
-                    ctx.device_info.supports_float64
+                    ctx.capabilities.supports_float64
                 );
                 if use_nddo {
                     println!(
-                        " [Vulkan GPU] Full 22-multipole NDDO SCF executes on CPU; GPU Coulomb kernel applies to --monopole runs."
+                        " [{} GPU] Full 22-multipole NDDO SCF executes on CPU; GPU Coulomb kernel applies to --monopole runs.",
+                        ctx.backend_name()
                     );
                 } else if use_fp32 {
-                    match GpuCoulombCalculatorFP32::new(Arc::clone(&ctx)) {
+                    match UniversalCoulombCalculatorFP32::new(Arc::clone(&ctx)) {
                         Ok(gpu_calc) => match gpu_calc.compute_batch(&batch, model.as_ref()) {
                             Ok(gpu_matrix) => {
                                 let mut gamma_f64 =
@@ -1471,42 +1785,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 ws.gamma = Some(gamma_f64);
                                 println!(
-                                    " [Vulkan GPU] Evaluated pairwise Coulomb matrix using FP32 hardware pipeline & dispatched to SCF solver."
+                                    " [{} GPU] Evaluated pairwise Coulomb matrix using FP32 Slang pipeline & dispatched to SCF solver.",
+                                    ctx.backend_name()
                                 );
                             }
                             Err(e) => {
                                 eprintln!(
-                                    " [Vulkan GPU Warning] Kernel dispatch failed: {}. Continuing on CPU.",
+                                    " [GPU Warning] Kernel dispatch failed: {}. Continuing on CPU.",
                                     e
                                 );
                             }
                         },
                         Err(e) => {
                             eprintln!(
-                                " [Vulkan GPU Warning] Failed to initialize FP32 pipeline: {}. Continuing on CPU.",
+                                " [GPU Warning] Failed to initialize FP32 pipeline: {}. Continuing on CPU.",
                                 e
                             );
                         }
                     }
                 } else {
-                    match GpuCoulombCalculator::new(Arc::clone(&ctx)) {
+                    match UniversalCoulombCalculator::new(Arc::clone(&ctx)) {
                         Ok(gpu_calc) => match gpu_calc.compute_batch(&batch, model.as_ref()) {
                             Ok(gpu_matrix) => {
                                 ws.gamma = Some(gpu_matrix);
                                 println!(
-                                    " [Vulkan GPU] Evaluated pairwise Coulomb matrix using native Float64 pipeline & dispatched to SCF solver."
+                                    " [{} GPU] Evaluated pairwise Coulomb matrix using native Float64 Slang pipeline & dispatched to SCF solver.",
+                                    ctx.backend_name()
                                 );
                             }
                             Err(e) => {
                                 eprintln!(
-                                    " [Vulkan GPU Warning] Kernel dispatch failed: {}. Continuing on CPU.",
+                                    " [GPU Warning] Kernel dispatch failed: {}. Continuing on CPU.",
                                     e
                                 );
                             }
                         },
                         Err(e) => {
                             eprintln!(
-                                " [Vulkan GPU Warning] Failed to initialize FP64 pipeline: {}. Continuing on CPU.",
+                                " [GPU Warning] Failed to initialize FP64 pipeline: {}. Continuing on CPU.",
                                 e
                             );
                         }
@@ -1515,7 +1831,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(e) => {
                 eprintln!(
-                    " [Vulkan GPU Warning] Failed to initialize Vulkan device: {}. Falling back to CPU.",
+                    " [GPU Warning] Failed to initialize CUDA/Vulkan GPU device: {}. Falling back to CPU.",
                     e
                 );
             }
@@ -1582,36 +1898,312 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let niter = final_scf.iterations;
         (final_scf, niter)
     } else if is_drc {
-        println!(
-            " [DRC] Starting Dynamic Reaction Coordinate Simulation (Velocity-Verlet BOMD)..."
-        );
-        let drc_opts = DrcOptions {
-            time_step_fs: 0.5,
-            total_steps: 500,
-            ensemble: DrcEnsemble::Nve,
-            target_temperature_k: 298.15,
-            berendsen_tau_fs: 100.0,
-            recording_interval: 10,
-            initial_velocities: InitialVelocities::Zero,
-            use_nddo,
-            scf_energy_tol: 1e-8,
-            scf_density_tol: 1e-7,
-            ..Default::default()
+        let gbsa_params = if cli.alpb || cli.gb {
+            Some(GbsaParams {
+                epsilon: cli.eps.or(parsed.eps).unwrap_or(78.4),
+                alpb_alpha: if cli.gb { 0.0 } else { ALPB_ALPHA_DEFAULT },
+            })
+        } else {
+            None
         };
+        let cosmo_params = if gbsa_params.is_some() {
+            None
+        } else {
+            cli.eps.or(parsed.eps).map(|epsilon| CosmoParams {
+                epsilon,
+                rsolv: 1.30005,
+            })
+        };
+
+        let md_h4 = if use_h4 {
+            Some(H4Parameters::default())
+        } else {
+            None
+        };
+        let md_hh = use_hh;
+
+        let target_temp = cli.temp.unwrap_or(if is_bomd { 300.0 } else { 298.15 });
+        let seed = cli.seed.unwrap_or(42);
+        let ensemble_name = cli
+            .ensemble
+            .as_deref()
+            .unwrap_or(if is_bomd { "nvt-csvr" } else { "nve" })
+            .to_ascii_lowercase();
+        let (ensemble, berendsen_tau_fs) = match ensemble_name.as_str() {
+            "nve" => (DrcEnsemble::Nve, cli.tau.unwrap_or(100.0)),
+            "nvt" | "berendsen" => (DrcEnsemble::Nvt, cli.tau.unwrap_or(100.0)),
+            "nvt-csvr" | "csvr" | "bussi" => (
+                DrcEnsemble::NvtCsvr {
+                    tau_fs: cli.tau.unwrap_or(20.0),
+                    seed,
+                },
+                cli.tau.unwrap_or(20.0),
+            ),
+            other => {
+                return Err(format!(
+                    "Unknown --ensemble '{}'. Supported: nve, nvt, nvt-csvr",
+                    other
+                )
+                .into());
+            }
+        };
+
+        let default_init_vel = if is_bomd && !matches!(ensemble, DrcEnsemble::Nve) {
+            "mb"
+        } else {
+            "zero"
+        };
+        let init_vel_name = cli
+            .init_vel
+            .as_deref()
+            .unwrap_or(default_init_vel)
+            .to_ascii_lowercase();
+        let initial_velocities = match init_vel_name.as_str() {
+            "zero" | "rest" => InitialVelocities::Zero,
+            "mb" | "maxwell-boltzmann" | "thermal" => InitialVelocities::MaxwellBoltzmann {
+                temperature_k: target_temp,
+                seed: Some(seed),
+            },
+            other => {
+                return Err(format!("Unknown --init-vel '{}'. Supported: zero, mb", other).into());
+            }
+        };
+
+        let extrap_spec =
+            cli.extrap
+                .as_deref()
+                .unwrap_or(if is_bomd { "subspace:3" } else { "none" });
+        let density_extrapolation = parse_density_extrapolation(extrap_spec)?;
+
+        let spherical_wall = cli.wall_radius.map(|radius_angstrom| {
+            let mut center = [0.0; 3];
+            let inv_n = 1.0 / (batch.natoms.max(1) as f64);
+            for i in 0..batch.natoms {
+                center[0] += batch.x[i] * inv_n;
+                center[1] += batch.y[i] * inv_n;
+                center[2] += batch.z[i] * inv_n;
+            }
+            SphericalWall {
+                center,
+                radius_angstrom,
+                force_constant_ev_per_a2: cli.wall_k.unwrap_or(1.0),
+            }
+        });
+
+        let total_steps = cli.steps.unwrap_or(500);
+        let time_step_fs = cli.dt.unwrap_or(0.5);
+        let recording_interval = cli
+            .record_every
+            .unwrap_or(if is_bomd { 1 } else { 10 })
+            .max(1);
+
+        println!(
+            " [{}] Starting Velocity-Verlet BOMD ({} steps, dt={:.3} fs, ensemble={}, extrap={}, solv={})...",
+            if is_bomd { "BOMD" } else { "DRC" },
+            total_steps,
+            time_step_fs,
+            ensemble_name,
+            extrap_spec,
+            if let Some(gp) = gbsa_params {
+                format!(
+                    "{}(eps={:.1})",
+                    if gp.alpb_alpha > 0.0 { "ALPB" } else { "GB" },
+                    gp.epsilon
+                )
+            } else if let Some(cp) = cosmo_params {
+                format!("COSMO(eps={:.1})", cp.epsilon)
+            } else {
+                "vacuum".to_string()
+            }
+        );
+
+        let drc_opts = DrcOptions {
+            time_step_fs,
+            total_steps,
+            ensemble,
+            target_temperature_k: target_temp,
+            berendsen_tau_fs,
+            recording_interval,
+            initial_velocities,
+            use_nddo,
+            scf_energy_tol: cli.scf_etol.unwrap_or(1e-8),
+            scf_density_tol: cli.scf_dtol.unwrap_or(if is_bomd { 1e-5 } else { 1e-7 }),
+            max_scf_iter: 60,
+            charge,
+            cosmo: cosmo_params,
+            gbsa: gbsa_params,
+            dispersion: disp_model,
+            h4_params: md_h4,
+            use_hh_repulsion: md_hh,
+            spherical_wall,
+            density_extrapolation,
+            record_mulliken_charges: true,
+            sp2_crossover_orbs: cli.sp2_crossover,
+            sp2_block_tol: cli.sp2_tol,
+        };
+
+        // Determine output trajectory / Mol* artifact paths
+        let resolved_dcd_path = cli.dcd.clone().or_else(|| {
+            cli.mvs
+                .as_ref()
+                .map(|mvs_p| mvs_p.with_file_name("trajectory.dcd"))
+        });
+        let resolved_pdb_path = cli.pdb_out.clone().or_else(|| {
+            cli.mvs
+                .as_ref()
+                .map(|mvs_p| mvs_p.with_file_name("system_init.pdb"))
+        });
+
+        let mut dcd_writer = if let Some(ref p) = resolved_dcd_path {
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let n_dof = if spherical_wall.is_some() {
+                3 * batch.natoms
+            } else {
+                (3 * batch.natoms).saturating_sub(6).max(1)
+            };
+            Some(DcdWriter::new(
+                File::create(p)?,
+                batch.natoms,
+                time_step_fs,
+                recording_interval,
+                n_dof,
+                16,
+            )?)
+        } else {
+            None
+        };
+
+        let mut extxyz_writer = if let Some(ref p) = cli.extxyz {
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            Some(ExtendedXyzWriter::new(File::create(p)?, 16))
+        } else {
+            None
+        };
+
+        let atomic_numbers = batch.atomic_numbers.clone();
+        let initial_coords: Vec<[f64; 3]> = (0..batch.natoms)
+            .map(|i| [batch.x[i], batch.y[i], batch.z[i]])
+            .collect();
+        let mut io_error: Option<io::Error> = None;
+
+        let md_start = Instant::now();
         let mut grad_ws = GradientWorkspace::allocate(batch.norbs);
         let mut drc_ws = DrcWorkspace::allocate(&batch);
-        let drc_res = run_dynamic_reaction_coordinate(
+        let drc_res = run_bomd_with_callback(
             &mut batch,
             model.as_ref(),
             &mut ws,
             &mut grad_ws,
             &mut drc_ws,
             &drc_opts,
+            |frame| {
+                if io_error.is_some() {
+                    return;
+                }
+                if let Some(ref mut w) = dcd_writer
+                    && let Err(e) = w.write_frame(frame)
+                {
+                    io_error = Some(e);
+                    return;
+                }
+                if let Some(ref mut w) = extxyz_writer
+                    && let Err(e) = w.write_frame(&atomic_numbers, frame)
+                {
+                    io_error = Some(e);
+                }
+            },
         );
+        let md_elapsed_ms = md_start.elapsed().as_secs_f64() * 1000.0;
+
+        if let Some(err) = io_error {
+            return Err(err.into());
+        }
+        if let Some(mut w) = dcd_writer {
+            w.finish()?;
+        }
+        if let Some(mut w) = extxyz_writer {
+            w.flush()?;
+        }
+
+        if let Some(ref pdb_p) = resolved_pdb_path {
+            if let Some(parent) = pdb_p.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            if let Some(ref orig_pdb) = parsed.source_pdb {
+                fs::write(pdb_p, orig_pdb)?;
+            } else {
+                let init_charges = drc_res
+                    .frames
+                    .first()
+                    .map(|f| f.mulliken_charges.clone())
+                    .filter(|q| q.len() == atomic_numbers.len())
+                    .unwrap_or_else(|| vec![0.0; atomic_numbers.len()]);
+                let pdb_text =
+                    export_molstar_pdb(&atomic_numbers, &initial_coords, &init_charges, None)?;
+                fs::write(pdb_p, pdb_text)?;
+            }
+        }
+
+        if let Some(ref mvs_p) = cli.mvs {
+            if let Some(parent) = mvs_p.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let topo_p = resolved_pdb_path
+                .as_ref()
+                .expect("resolved_pdb_path is always set when --mvs is provided");
+            let dcd_p = resolved_dcd_path
+                .as_ref()
+                .expect("resolved_dcd_path is always set when --mvs is provided");
+            let focus_owned = if let Some(ref spec) = cli.focus {
+                parse_focus_residues(spec)?
+            } else {
+                Vec::new()
+            };
+            let focus_refs: Vec<(&str, i32)> = focus_owned
+                .iter()
+                .map(|(c, seq)| (c.as_str(), *seq))
+                .collect();
+            let topo_url = relative_url_for_mvs(mvs_p, topo_p);
+            let dcd_url = relative_url_for_mvs(mvs_p, dcd_p);
+            let mvs_json = export_mvs_trajectory_scene(
+                &topo_url,
+                "pdb",
+                &dcd_url,
+                &focus_refs,
+                cli.backbone_opacity.unwrap_or(0.30),
+            )?;
+            fs::write(mvs_p, mvs_json)?;
+        }
+
+        let mean_scf = if !drc_res.frames.is_empty() {
+            drc_res
+                .frames
+                .iter()
+                .map(|f| f.scf_iterations as f64)
+                .sum::<f64>()
+                / (drc_res.frames.len() as f64)
+        } else {
+            0.0
+        };
         println!(
-            " [DRC] Trajectory complete: {} steps ({} frames recorded)",
+            " [{}] Trajectory complete: {} steps ({} frames recorded) in {:.2} ms ({:.2} ms/step)",
+            if is_bomd { "BOMD" } else { "DRC" },
             drc_opts.total_steps,
-            drc_res.frames.len()
+            drc_res.frames.len(),
+            md_elapsed_ms,
+            md_elapsed_ms / (drc_opts.total_steps.max(1) as f64)
         );
         println!(
             "   Initial Energy : {:12.6} eV | Final Energy : {:12.6} eV",
@@ -1622,18 +2214,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             drc_res.energy_drift_ev_per_ps, drc_res.max_energy_drift_ev
         );
         println!(
-            "   Avg Temperature: {:8.2} K",
-            drc_res.average_temperature_k
+            "   Avg Temperature: {:8.2} K | Mean SCF/step: {:.2}",
+            drc_res.average_temperature_k, mean_scf
         );
-        let final_scf = run_rhf_scf_adaptive_with_nddo(
-            &batch,
-            model.as_ref(),
-            &mut ws,
-            60,
-            1e-7,
-            1e-6,
+        if let Some(ref p) = resolved_dcd_path {
+            println!("   Exported DCD   : {}", p.display());
+        }
+        if let Some(ref p) = cli.extxyz {
+            println!("   Exported ExtXYZ: {}", p.display());
+        }
+        if let Some(ref p) = resolved_pdb_path {
+            println!("   Exported PDB   : {}", p.display());
+        }
+        if let Some(ref p) = cli.mvs {
+            println!("   Exported MVS   : {}", p.display());
+        }
+
+        let mut final_scf_opts = ScfOptions {
+            max_iter: 60,
+            energy_tol_ev: 1e-7,
+            density_tol: 1e-6,
             use_nddo,
-        );
+            charge,
+            cosmo: cosmo_params,
+            gbsa: gbsa_params,
+            ..Default::default()
+        };
+        if let Some(co) = cli.sp2_crossover {
+            final_scf_opts.sp2_crossover_orbs = co;
+        }
+        if let Some(tol) = cli.sp2_tol {
+            final_scf_opts.sp2_block_tol = tol;
+        }
+        let final_scf =
+            if gbsa_params.is_some() || cli.sp2_crossover.is_some() || cli.sp2_tol.is_some() {
+                run_rhf_scf_with_options(&batch, model.as_ref(), &mut ws, &final_scf_opts)
+            } else {
+                run_rhf_scf_adaptive_with_nddo_cosmo_and_charge(
+                    &batch,
+                    model.as_ref(),
+                    &mut ws,
+                    60,
+                    1e-7,
+                    1e-6,
+                    use_nddo,
+                    cosmo_params,
+                    charge,
+                )
+            };
         let niter = final_scf.iterations;
         (final_scf, niter)
     } else if is_ts {
@@ -1717,6 +2345,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let charge = cli.charge.or(parsed.charge).unwrap_or(0);
         let opts = OptimizationOptions {
+            dispersion: disp_model,
+            h_bonds: use_h4,
+            hh_repulsion: use_hh,
             max_cycles: 100,
             grad_rms_tol: 0.5,
             grad_max_tol: 1.0,
@@ -1727,6 +2358,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             opt_mask: Some(opt_mask),
             cosmo: cosmo_params,
             charge,
+            ..Default::default()
         };
 
         let mut grad_ws = GradientWorkspace::allocate(batch.norbs);
@@ -1840,10 +2472,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (opt_res.final_scf, niter)
         }
     } else {
-        let cosmo_params = cli.eps.or(parsed.eps).map(|epsilon| CosmoParams {
-            epsilon,
-            rsolv: 1.30005,
-        });
+        let gbsa_params = if cli.alpb || cli.gb {
+            Some(GbsaParams {
+                epsilon: cli.eps.or(parsed.eps).unwrap_or(78.4),
+                alpb_alpha: if cli.gb { 0.0 } else { ALPB_ALPHA_DEFAULT },
+            })
+        } else {
+            None
+        };
+        let cosmo_params = if gbsa_params.is_some() {
+            None
+        } else {
+            cli.eps.or(parsed.eps).map(|epsilon| CosmoParams {
+                epsilon,
+                rsolv: 1.30005,
+            })
+        };
 
         let charge = cli.charge.or(parsed.charge).unwrap_or(0);
         let mut total_val_elecs = -(charge as f64);
@@ -1929,32 +2573,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 " [SCF] Running Roothaan-Hall Self-Consistent Field (NDDO: {}, Charge: {})...",
                 use_nddo, charge
             );
-            if let Some(cp) = cosmo_params {
+            if let Some(gp) = gbsa_params {
+                println!(
+                    " [{}] Smooth radial solvation active: EPS = {:.2}, ALPHA = {:.6}",
+                    if gp.alpb_alpha > 0.0 { "ALPB" } else { "GB" },
+                    gp.epsilon,
+                    gp.alpb_alpha
+                );
+            } else if let Some(cp) = cosmo_params {
                 println!(
                     " [COSMO] Implicit solvation active: EPS = {:.2}, RSOLV = {:.5} A",
                     cp.epsilon, cp.rsolv
                 );
             }
-            let res = run_rhf_scf_adaptive_with_nddo_cosmo_and_charge(
-                &batch,
-                model.as_ref(),
-                &mut ws,
-                60,
-                1e-7,
-                1e-6,
-                use_nddo,
-                cosmo_params,
-                charge,
-            );
+            let res =
+                if gbsa_params.is_some() || cli.sp2_crossover.is_some() || cli.sp2_tol.is_some() {
+                    let mut scf_opts = ScfOptions {
+                        max_iter: 60,
+                        energy_tol_ev: 1e-7,
+                        density_tol: 1e-6,
+                        use_nddo,
+                        charge,
+                        cosmo: cosmo_params,
+                        gbsa: gbsa_params,
+                        ..Default::default()
+                    };
+                    if let Some(co) = cli.sp2_crossover {
+                        scf_opts.sp2_crossover_orbs = co;
+                    }
+                    if let Some(tol) = cli.sp2_tol {
+                        scf_opts.sp2_block_tol = tol;
+                    }
+                    run_rhf_scf_with_options(&batch, model.as_ref(), &mut ws, &scf_opts)
+                } else {
+                    run_rhf_scf_adaptive_with_nddo_cosmo_and_charge(
+                        &batch,
+                        model.as_ref(),
+                        &mut ws,
+                        60,
+                        1e-7,
+                        1e-6,
+                        use_nddo,
+                        cosmo_params,
+                        charge,
+                    )
+                };
             let niter = res.iterations;
             (res, niter)
         }
     };
 
-    let cosmo_params = cli.eps.or(parsed.eps).map(|epsilon| CosmoParams {
-        epsilon,
-        rsolv: 1.30005,
-    });
+    let cosmo_params = if cli.alpb || cli.gb {
+        None
+    } else {
+        cli.eps.or(parsed.eps).map(|epsilon| CosmoParams {
+            epsilon,
+            rsolv: 1.30005,
+        })
+    };
 
     let is_force = cli.force || parsed.is_force_requested;
     let force_result = if is_force {
@@ -1971,6 +2647,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let hess_opts = HessianOptions {
+            dispersion: disp_model,
+            h_bonds: use_h4,
+            hh_repulsion: use_hh,
             delta: 1.0e-3,
             recompute_scf: true,
             use_nddo,
@@ -2067,19 +2746,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let elapsed = start_time.elapsed();
-    let disp_key = cli.disp.as_deref().map(|s| s.to_ascii_lowercase());
-    let disp_model = match disp_key.as_deref() {
-        Some("none") | Some("off") => None,
-        Some("d3") | Some("d3bj") | Some("d3-bj") | Some("pm6-d3") | Some("am1-d3") => {
-            Some(DispersionModel::D3Bj)
-        }
-        Some("pm6-dh+") | Some("pm6-dh2") | Some("dh+") => Some(DispersionModel::Pm6DhPlus),
-        Some("pm7") => Some(DispersionModel::Pm7),
-        _ => parsed.dispersion,
-    };
-    let use_h4 = cli.d3h4 || parsed.use_h4;
-    let use_hh = cli.d3h4 || parsed.use_hh;
-
     let (hof_kcal, charges, pops, dipole, non_cov) = compute_wavefunction_properties(
         &batch,
         model.as_ref(),
@@ -2511,7 +3177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         out,
         "   Backend:   {}",
         if use_gpu && !use_nddo {
-            "Vulkan GPU (Monopole)"
+            "Universal GPU (Monopole)"
         } else {
             "CPU"
         }

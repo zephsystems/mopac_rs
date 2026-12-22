@@ -12,23 +12,34 @@ Validates:
 7. Dictionary conversion and error handling.
 """
 
+import importlib.util
 import os
 import sys
 import unittest
 
-# Ensure target/release or target/debug is in sys.path (release takes precedence)
-for build_dir in ["target/debug", "target/release"]:
-    abs_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../", build_dir))
-    if os.path.exists(abs_dir):
-        # Create symlink if libmopac_py.so exists and mopac_py.so does not
-        lib_so = os.path.join(abs_dir, "libmopac_py.so")
-        mod_so = os.path.join(abs_dir, "mopac_py.so")
-        if os.path.exists(lib_so) and not os.path.exists(mod_so):
-            try:
-                os.symlink("libmopac_py.so", mod_so)
-            except OSError:
-                pass
-        sys.path.insert(0, abs_dir)
+# Ensure either the installed maturin editable/wheel package or `python/mopac_py` + built `_core` is importable.
+_repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../"))
+_py_src = os.path.join(_repo_root, "python")
+_pkg_dir = os.path.join(_py_src, "mopac_py")
+if importlib.util.find_spec("mopac_py") is None:
+    _has_compiled = os.path.isdir(_pkg_dir) and any(
+        f.startswith("_core") and (f.endswith(".so") or f.endswith(".pyd"))
+        for f in os.listdir(_pkg_dir)
+        if os.path.exists(os.path.join(_pkg_dir, f))
+    )
+    if not _has_compiled:
+        for build_dir in ["target/release", "target/debug"]:
+            abs_dir = os.path.join(_repo_root, build_dir)
+            lib_core = os.path.join(abs_dir, "lib_core.so")
+            mod_core = os.path.join(_pkg_dir, "_core.so")
+            if os.path.exists(lib_core) and not os.path.lexists(mod_core):
+                try:
+                    os.symlink(lib_core, mod_core)
+                    break
+                except OSError:
+                    pass
+    if os.path.isdir(_py_src) and _py_src not in sys.path:
+        sys.path.insert(0, _py_src)
 
 import mopac_py
 
@@ -530,6 +541,13 @@ class TestMopacPyBindings(unittest.TestCase):
         expected_j01 = ev_factor / math.sqrt(2.5**2 + (rho_sc + rho_ti)**2)
         self.assertAlmostEqual(mat_gpu[0][1], expected_j01, places=12)
         self.assertAlmostEqual(mat_gpu[1][0], expected_j01, places=12)
+
+        mat_fb = mopac_py.compute_coulomb_matrix_gpu(
+            atoms, coords, method="PM6", fp32=False, allow_cpu_fallback=True
+        )
+        for i in range(5):
+            for j in range(5):
+                self.assertAlmostEqual(mat_fb[i][j], mat_gpu[i][j], places=12)
 
     def test_calculate_without_gradients_pm7(self):
         """Verify compute_gradients=False skips analytical gradients while matching PM7 energy exactly."""

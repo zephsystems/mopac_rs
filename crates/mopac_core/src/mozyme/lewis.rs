@@ -120,6 +120,10 @@ pub fn construct_lewis_structure(batch: &MolecularBatch) -> LewisStructure {
         }
     }
 
+    // 1b. Conjugated / Kekule pi-bond completion (handles aromatic sp2 rings like Phe/Tyr/Trp/His
+    //     and carboxylate/amide carbonyls whose C-C/C-O distance falls just above 0.89 * r_sum).
+    assign_kekule_pi_bonds(batch, &mut bonds, &coordination_numbers);
+
     // 2. Compute lone pairs and formal charges on each atom
     let mut lone_pairs = Vec::with_capacity(natoms);
     let mut formal_charges = vec![0i8; natoms];
@@ -195,6 +199,123 @@ fn determine_bond_order(z1: u8, z2: u8, dist: f64, r_sum: f64) -> usize {
     } else {
         // Single bond region (e.g. peptide C-N ~ 1.34 A / 1.47 = 0.91, C-C ~ 1.54 A / 1.52 = 1.01)
         1
+    }
+}
+
+/// Upgrade single bonds to conjugated double (or triple) bonds so unsaturated `sp2`/`sp`
+/// atoms (aromatic rings, guanidinium, carboxylates, imines) reach closed-shell Lewis octets.
+fn assign_kekule_pi_bonds(
+    batch: &MolecularBatch,
+    bonds: &mut [LewisBond],
+    coordination_numbers: &[usize],
+) {
+    let natoms = batch.natoms;
+    let mut bond_order_sum = vec![0usize; natoms];
+    for b in bonds.iter() {
+        bond_order_sum[b.atom1] += b.order;
+        bond_order_sum[b.atom2] += b.order;
+    }
+
+    let mut pi_demand = vec![0usize; natoms];
+    for i in 0..natoms {
+        let z = batch.atomic_numbers[i];
+        let deg = coordination_numbers[i];
+        let bsum = bond_order_sum[i];
+        pi_demand[i] = match z {
+            6 | 14 => 4usize.saturating_sub(bsum), // C, Si target octet bond sum 4 when sp2/sp
+            7 | 15 => {
+                // Pyridine/imine/his N with 2 neighbors wants 1 pi bond; sp3/amide N (deg >= 3) has lone pair
+                if deg == 2 {
+                    3usize.saturating_sub(bsum)
+                } else {
+                    0
+                }
+            }
+            8 | 16 => {
+                // Terminal carbonyl/carboxylate O/S (deg == 1) may accept 1 pi bond
+                if deg == 1
+                    && bonds
+                        .iter()
+                        .any(|b| (b.atom1 == i || b.atom2 == i) && b.distance < 1.75)
+                {
+                    2usize.saturating_sub(bsum)
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+    }
+
+    // Build adjacency list of upgradeable bond indices per atom
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); natoms];
+    for (b_idx, b) in bonds.iter().enumerate() {
+        if b.order < 3 && pi_demand[b.atom1] > 0 && pi_demand[b.atom2] > 0 {
+            adj[b.atom1].push(b_idx);
+            adj[b.atom2].push(b_idx);
+        }
+    }
+
+    // Karp-Sipser matching: prioritize unsaturated atoms with the fewest unsaturated neighbors
+    loop {
+        let mut best_u: Option<usize> = None;
+        let mut best_deg = usize::MAX;
+        for u in 0..natoms {
+            if pi_demand[u] == 0 {
+                continue;
+            }
+            let cand_count = adj[u]
+                .iter()
+                .filter(|&&bi| {
+                    let b = &bonds[bi];
+                    let v = if b.atom1 == u { b.atom2 } else { b.atom1 };
+                    b.order < 3 && pi_demand[v] > 0
+                })
+                .count();
+            if cand_count > 0 && cand_count < best_deg {
+                best_deg = cand_count;
+                best_u = Some(u);
+                if cand_count == 1 {
+                    break;
+                }
+            }
+        }
+        let Some(u) = best_u else {
+            break;
+        };
+
+        let mut best_edge: Option<(usize, usize)> = None;
+        let mut best_v_score = usize::MAX;
+        for &bi in &adj[u] {
+            let b = &bonds[bi];
+            if b.order >= 3 {
+                continue;
+            }
+            let v = if b.atom1 == u { b.atom2 } else { b.atom1 };
+            if pi_demand[v] == 0 {
+                continue;
+            }
+            let v_deg = adj[v]
+                .iter()
+                .filter(|&&bj| {
+                    let b2 = &bonds[bj];
+                    let w = if b2.atom1 == v { b2.atom2 } else { b2.atom1 };
+                    b2.order < 3 && pi_demand[w] > 0
+                })
+                .count();
+            if v_deg < best_v_score {
+                best_v_score = v_deg;
+                best_edge = Some((bi, v));
+            }
+        }
+
+        if let Some((bi, v)) = best_edge {
+            bonds[bi].order += 1;
+            pi_demand[u] -= 1;
+            pi_demand[v] -= 1;
+        } else {
+            pi_demand[u] = 0;
+        }
     }
 }
 

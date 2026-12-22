@@ -9,7 +9,7 @@ use crate::integrals::core_repulsion::compute_total_core_repulsion;
 use crate::parameters::ParameterModel;
 use crate::scf::density::{compute_density_matrix, compute_electronic_energy, max_density_diff};
 use crate::scf::eigensolver::diagonalize_symmetric_with_work;
-use crate::types::{MolecularBatch, ScfWorkspace};
+use crate::types::{IterationControl, IterationProgress, MolecularBatch, ScfWorkspace};
 
 /// Summary result of a completed Self-Consistent Field calculation.
 #[derive(Debug, Clone, PartialEq)]
@@ -329,7 +329,32 @@ pub fn run_rhf_scf_with_options_and_solvation(
     Option<crate::solvation::CosmoState>,
     Option<crate::solvation::GbsaState>,
 ) {
+    let (res, cs, gs, _) = run_rhf_scf_with_options_and_callback::<
+        fn(IterationProgress) -> IterationControl,
+    >(batch, model, ws, options, None);
+    (res, cs, gs)
+}
+
+/// Run a complete closed-shell (RHF) SCF calculation with an optional per-iteration progress/cancellation callback.
+///
+/// Returns `(ScfResult, Option<CosmoState>, Option<GbsaState>, aborted)`.
+pub fn run_rhf_scf_with_options_and_callback<F>(
+    batch: &MolecularBatch,
+    model: &dyn ParameterModel,
+    ws: &mut ScfWorkspace,
+    options: &ScfOptions,
+    mut callback: Option<&mut F>,
+) -> (
+    ScfResult,
+    Option<crate::solvation::CosmoState>,
+    Option<crate::solvation::GbsaState>,
+    bool,
+)
+where
+    F: FnMut(IterationProgress) -> IterationControl,
+{
     assert_eq!(ws.norbs, batch.norbs);
+    let t_start = std::time::Instant::now();
 
     let nocc = compute_rhf_nocc(batch, model, options.charge, ws.norbs);
     let (enuc, mut cosmo_state, gbsa_state) = prepare_scf_hamiltonian(batch, model, ws, options);
@@ -384,12 +409,15 @@ pub fn run_rhf_scf_with_options_and_solvation(
     // to avoid core collapse and skip an initial O(N^3) H_core diagonalization.
     let has_warm_density =
         options.reuse_density && ws.density.data.iter().any(|&x| x.abs() > 1e-12);
+    // Screen polar clusters before occupying orbitals. For hydrocarbons the
+    // equal-population guess is the identity and has a spurious zero commutator.
+    let screen_cluster = screened_start(batch);
     if !has_warm_density {
         let has_heavy_element = batch
             .atomic_numbers
             .iter()
             .any(|&z| z >= 9 && z != 10 && z != 18);
-        if has_heavy_element || use_sp2 {
+        if has_heavy_element || use_sp2 || screen_cluster {
             // Authentic OpenMOPAC initial guess (moldat.F90 lines 730-790, iter.F90 lines 182-188):
             // Initialize density matrix with atomic orbital populations pdiag to avoid unphysical
             // core collapse in heavy-atom molecules (Cl, Br, S, etc.).
@@ -452,6 +480,7 @@ pub fn run_rhf_scf_with_options_and_solvation(
     ws.diis.reset();
     let mut prev_energy = 0.0f64;
     let mut converged = false;
+    let mut aborted = false;
     let mut iters_done = 0;
     let mut last_diel_ev: Option<f64> = None;
     let mut consecutive_e_conv = 0usize;
@@ -478,9 +507,12 @@ pub fn run_rhf_scf_with_options_and_solvation(
         let e_total = e_elec + enuc;
 
         // Apply Pulay DIIS acceleration (modifies ws.fock in-place if m >= 2)
-        let diis_res = ws
-            .diis
-            .push_and_extrapolate(&mut ws.fock, &ws.density, &mut ws.tmp2);
+        let diis_res = ws.diis.push_and_extrapolate_opt(
+            &mut ws.fock,
+            &ws.density,
+            &mut ws.tmp2,
+            !screen_cluster || last_delta_p <= 0.5,
+        );
 
         // Determine effective Saunders-Hillier level shift:
         // 1. Explicit level_shift_ev requested by caller
@@ -604,8 +636,36 @@ pub fn run_rhf_scf_with_options_and_solvation(
             && (diis_res.rms_error * delta_p) < options.energy_tol_ev
             && diis_res.max_error < (options.density_tol * 200.0).max(5e-3);
 
-        if iter > 1 && (p_converged || e_converged || consec_e_converged || grad_p_converged) {
+        if iter > 1
+            && eff_shift == 0.0
+            && (p_converged || e_converged || consec_e_converged || grad_p_converged)
+        {
             converged = true;
+            ws.density.data.copy_from_slice(&ws.tmp1.data);
+            if let Some(cb) = callback.as_deref_mut()
+                && cb(IterationProgress {
+                    iteration: iter,
+                    total_energy_ev: e_total,
+                    delta_e_ev: delta_e,
+                    residual: delta_p,
+                    elapsed_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                }) == IterationControl::Abort
+            {
+                aborted = true;
+            }
+            break;
+        }
+
+        if let Some(cb) = callback.as_deref_mut()
+            && cb(IterationProgress {
+                iteration: iter,
+                total_energy_ev: e_total,
+                delta_e_ev: delta_e,
+                residual: delta_p,
+                elapsed_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+            }) == IterationControl::Abort
+        {
+            aborted = true;
             ws.density.data.copy_from_slice(&ws.tmp1.data);
             break;
         }
@@ -613,7 +673,9 @@ pub fn run_rhf_scf_with_options_and_solvation(
         prev_energy = e_total;
 
         // If DIIS diverges or error explodes, reset DIIS to fall back to stable damping
-        if diis_res.max_error > 8.0 && iter > 2 {
+        if (iter == 1 && !has_warm_density && screen_cluster)
+            || (diis_res.max_error > 8.0 && iter > 2)
+        {
             ws.diis.reset();
         }
 
@@ -697,7 +759,7 @@ pub fn run_rhf_scf_with_options_and_solvation(
         dielectric_energy_ev: last_diel_ev,
         density_change: last_delta_p,
     };
-    (res, cosmo_state, gbsa_state)
+    (res, cosmo_state, gbsa_state, aborted)
 }
 
 /// Run a complete closed-shell (RHF) Self-Consistent Field calculation with standard defaults.
@@ -718,9 +780,33 @@ pub fn run_rhf_scf_shift_safe(
     ws: &mut ScfWorkspace,
     options: &ScfOptions,
 ) -> ScfResult {
-    let shifted = run_rhf_scf_with_options(batch, model, ws, options);
-    if !shifted.converged || options.level_shift_ev <= 0.0 {
-        return shifted;
+    run_rhf_scf_shift_safe_with_options_and_callback::<fn(IterationProgress) -> IterationControl>(
+        batch, model, ws, options, None,
+    )
+    .0
+}
+
+/// Callback-enabled variant of [`run_rhf_scf_shift_safe`] preserving the unshifted root-selection
+/// guard while propagating per-iteration progress and cancellation signals across both passes.
+pub fn run_rhf_scf_shift_safe_with_options_and_callback<F>(
+    batch: &MolecularBatch,
+    model: &dyn ParameterModel,
+    ws: &mut ScfWorkspace,
+    options: &ScfOptions,
+    mut callback: Option<&mut F>,
+) -> (
+    ScfResult,
+    Option<crate::solvation::CosmoState>,
+    Option<crate::solvation::GbsaState>,
+    bool,
+)
+where
+    F: FnMut(IterationProgress) -> IterationControl,
+{
+    let (shifted, cs, gs, aborted) =
+        run_rhf_scf_with_options_and_callback(batch, model, ws, options, callback.as_deref_mut());
+    if aborted || !shifted.converged || options.level_shift_ev <= 0.0 {
+        return (shifted, cs, gs, aborted);
     }
     let mut fresh = ScfWorkspace::allocate(batch.norbs);
     let unshifted_opts = ScfOptions {
@@ -729,16 +815,20 @@ pub fn run_rhf_scf_shift_safe(
         reuse_density: false,
         ..options.clone()
     };
-    let fresh_res = run_rhf_scf_with_options(batch, model, &mut fresh, &unshifted_opts);
+    let (fresh_res, fresh_cs, fresh_gs, fresh_aborted) =
+        run_rhf_scf_with_options_and_callback(batch, model, &mut fresh, &unshifted_opts, callback);
+    if fresh_aborted {
+        return (fresh_res, fresh_cs, fresh_gs, true);
+    }
     if fresh_res.converged && fresh_res.total_energy_ev < shifted.total_energy_ev - 1e-9 {
         // The unshifted map has a lower solution; adopt it and keep the
         // caller's workspace density consistent with the reported result.
         ws.density.data.copy_from_slice(&fresh.density.data);
         let mut result = fresh_res;
         result.iterations += shifted.iterations;
-        result
+        (result, fresh_cs, fresh_gs, false)
     } else {
-        shifted
+        (shifted, cs, gs, false)
     }
 }
 
@@ -847,6 +937,154 @@ pub fn run_rhf_scf_adaptive_with_nddo_and_cosmo(
         cosmo,
         0,
     )
+}
+
+// Smaller polar systems also benefit from screening. Discard the first
+// atomic DIIS sample, since the hydrocarbon guess commutes with any Fock matrix.
+fn screened_start(batch: &MolecularBatch) -> bool {
+    batch.natoms >= 32
+        || (batch.natoms >= 20 && batch.atomic_numbers.iter().any(|&z| matches!(z, 7 | 8)))
+}
+
+/// Run an adaptive multi-tier SCF calculation preserving full `ScfOptions` (`gbsa`, `cosmo`,
+/// `external_charges`, `sp2_crossover_orbs`, `sp2_block_tol`) and optional progress/abort callback.
+pub fn run_rhf_scf_adaptive_with_options_and_callback<F>(
+    batch: &MolecularBatch,
+    model: &dyn ParameterModel,
+    ws: &mut ScfWorkspace,
+    base_options: &ScfOptions,
+    mut callback: Option<&mut F>,
+) -> (
+    ScfResult,
+    Option<crate::solvation::CosmoState>,
+    Option<crate::solvation::GbsaState>,
+    bool,
+)
+where
+    F: FnMut(IterationProgress) -> IterationControl,
+{
+    let stages = [
+        ScfOptions {
+            level_shift_ev: base_options.level_shift_ev,
+            damping: base_options.damping,
+            ..base_options.clone()
+        },
+        ScfOptions {
+            max_iter: base_options.max_iter.saturating_mul(2).max(80),
+            level_shift_ev: 8.0,
+            damping: 0.5,
+            reuse_density: true,
+            ..base_options.clone()
+        },
+        ScfOptions {
+            max_iter: base_options.max_iter.saturating_mul(2).max(80),
+            level_shift_ev: 4.44,
+            damping: 0.7,
+            reuse_density: true,
+            ..base_options.clone()
+        },
+        ScfOptions {
+            max_iter: base_options.max_iter.saturating_mul(2).max(80),
+            level_shift_ev: 8.0,
+            damping: 0.7,
+            reuse_density: true,
+            ..base_options.clone()
+        },
+        ScfOptions {
+            max_iter: base_options.max_iter.saturating_mul(3).max(120),
+            energy_tol_ev: base_options.energy_tol_ev * 5.0,
+            density_tol: base_options.density_tol * 5.0,
+            level_shift_ev: 15.0,
+            damping: 0.85,
+            reuse_density: true,
+            ..base_options.clone()
+        },
+    ];
+
+    let mut last_res = ScfResult {
+        converged: false,
+        iterations: 0,
+        total_energy_ev: 0.0,
+        electronic_energy_ev: 0.0,
+        nuclear_repulsion_ev: 0.0,
+        homo_energy_ev: 0.0,
+        lumo_energy_ev: 0.0,
+        dielectric_energy_ev: None,
+        density_change: f64::INFINITY,
+    };
+    let mut last_cosmo = None;
+    let mut last_gbsa = None;
+    let mut converged_stage = 0usize;
+    let mut total_iters = 0usize;
+    let mut aborted = false;
+
+    for (stage_idx, opts) in stages.into_iter().enumerate() {
+        if stage_idx > 0 {
+            ws.reset_keeping_density();
+        }
+        let (mut res, cs, gs, stage_aborted) =
+            run_rhf_scf_with_options_and_callback(batch, model, ws, &opts, callback.as_deref_mut());
+        total_iters += res.iterations;
+        res.iterations = total_iters;
+        last_res = res;
+        last_cosmo = cs;
+        last_gbsa = gs;
+        if stage_aborted {
+            aborted = true;
+            break;
+        }
+        if last_res.converged {
+            converged_stage = stage_idx;
+            break;
+        }
+    }
+
+    // The polar cluster loop only accepts convergence after shift removal.
+    // Retain the independent lower-root check for small molecules.
+    if !aborted && last_res.converged && converged_stage > 0 && !screened_start(batch) {
+        let mut fresh = ScfWorkspace::allocate(batch.norbs);
+        let fresh_opts = ScfOptions {
+            max_iter: base_options.max_iter.saturating_mul(2).max(80),
+            level_shift_ev: 0.0,
+            damping: 0.5,
+            reuse_density: false,
+            ..base_options.clone()
+        };
+        let (fresh_res, fresh_cs, fresh_gs, fresh_aborted) =
+            run_rhf_scf_with_options_and_callback(batch, model, &mut fresh, &fresh_opts, callback);
+        if fresh_aborted {
+            aborted = true;
+        } else if fresh_res.converged && fresh_res.total_energy_ev < last_res.total_energy_ev - 1e-9
+        {
+            ws.density.data.copy_from_slice(&fresh.density.data);
+            ws.eigenvectors
+                .data
+                .copy_from_slice(&fresh.eigenvectors.data);
+            ws.eigenvalues.copy_from_slice(&fresh.eigenvalues);
+            let mut r = fresh_res;
+            r.iterations += last_res.iterations;
+            last_res = r;
+            last_cosmo = fresh_cs;
+            last_gbsa = fresh_gs;
+        }
+    }
+
+    if !aborted && !last_res.converged && base_options.gbsa.is_none() {
+        ws.reset_keeping_density();
+        let soscf_opts = ScfOptions {
+            max_iter: base_options.max_iter.saturating_mul(2).max(80),
+            level_shift_ev: 0.0,
+            reuse_density: true,
+            ..base_options.clone()
+        };
+        let soscf_res =
+            crate::scf::soscf::run_rhf_soscf_with_options(batch, model, ws, &soscf_opts);
+        if soscf_res.converged {
+            last_res = soscf_res;
+        }
+    }
+
+    (last_res, last_cosmo, last_gbsa, aborted)
 }
 
 /// Run an adaptive multi-tier SCF calculation with automatic converger escalation, NDDO multipoles, COSMO solvation, and molecular charge.
@@ -964,7 +1202,7 @@ pub fn run_rhf_scf_adaptive_with_nddo_cosmo_and_charge(
         }
     }
 
-    if last_res.converged && converged_stage > 0 {
+    if last_res.converged && converged_stage > 0 && !screened_start(batch) {
         // A shifted stage must never report a higher-energy solution than the
         // plain unshifted run would find (see run_rhf_scf_shift_safe).
         let mut fresh = ScfWorkspace::allocate(batch.norbs);

@@ -50,6 +50,72 @@ impl AtomGpu {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CoulombPushConstantsF64 {
+    pub num_atoms: u32,
+    pub pad0: u32,
+    pub ev_angstrom_factor: f64,
+}
+
+#[cfg(feature = "cuda")]
+mod cuda_traits {
+    use super::{AtomGpu, CoulombPushConstantsF64};
+    use versorc_math::gpu::universal::cuda::{DeviceRepr, ValidAsZeroBits};
+    unsafe impl DeviceRepr for AtomGpu {}
+    unsafe impl ValidAsZeroBits for AtomGpu {}
+    unsafe impl DeviceRepr for CoulombPushConstantsF64 {}
+}
+
+pub(crate) fn prepare_atoms_f64(
+    batch: &MolecularBatch,
+    model: &dyn ParameterModel,
+) -> Vec<AtomGpu> {
+    let n = batch.natoms;
+    let mut atoms = Vec::with_capacity(n);
+    for i in 0..n {
+        let z = batch.atomic_numbers[i];
+        let param = model
+            .get_element(z)
+            .expect("Unsupported atomic element in batch");
+        let pocord = model.get_pocord(z);
+        atoms.push(AtomGpu::from_element_params(
+            batch.x[i], batch.y[i], batch.z[i], param.gss, pocord,
+        ));
+    }
+    atoms
+}
+
+/// Deterministic CPU FP64 fallback for the pairwise Dewar-Klopman monopole Coulomb matrix.
+/// Matches `coulomb.slang` (including transition-metal `pocord` screening) for headless hosts
+/// or GPUs without native `shaderFloat64`.
+pub fn compute_coulomb_matrix_cpu(
+    batch: &MolecularBatch,
+    model: &dyn ParameterModel,
+) -> AlignedMatrix<f64> {
+    let atoms = prepare_atoms_f64(batch, model);
+    let n = atoms.len();
+    let mut out = AlignedMatrix::zeroed(n, n);
+    for i in 0..n {
+        let a = atoms[i];
+        let rho_a = EV_ANGSTROM_FACTOR / (2.0 * a.gss);
+        for (j, b) in atoms.iter().enumerate() {
+            if i == j {
+                out.set(i, j, a.gss);
+            } else {
+                let dx = a.x - b.x;
+                let dy = a.y - b.y;
+                let dz = a.z - b.z;
+                let r2 = dx * dx + dy * dy + dz * dz;
+                let rho_b = EV_ANGSTROM_FACTOR / (2.0 * b.gss);
+                let rho_sum = rho_a + rho_b;
+                out.set(i, j, EV_ANGSTROM_FACTOR / (r2 + rho_sum * rho_sum).sqrt());
+            }
+        }
+    }
+    out
+}
+
 /// Vulkan compute pipeline for parallel evaluation of two-center two-electron integrals.
 pub struct GpuCoulombCalculator {
     ctx: Arc<VulkanContext>,
@@ -297,17 +363,7 @@ impl GpuCoulombCalculator {
         if n == 0 {
             return Ok(AlignedMatrix::zeroed(0, 0));
         }
-        let mut atoms = Vec::with_capacity(n);
-        for i in 0..n {
-            let z = batch.atomic_numbers[i];
-            let param = model
-                .get_element(z)
-                .expect("Unsupported atomic element in batch");
-            let pocord = model.get_pocord(z);
-            atoms.push(AtomGpu::from_element_params(
-                batch.x[i], batch.y[i], batch.z[i], param.gss, pocord,
-            ));
-        }
+        let atoms = prepare_atoms_f64(batch, model);
 
         // Fast path: use pre-allocated zero-allocation GPU workspace
         if let Ok(mut ws_guard) = self.default_workspace.lock() {

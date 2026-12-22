@@ -9,10 +9,10 @@
 [![Docs.rs](https://docs.rs/mopac_core/badge.svg)](https://docs.rs/mopac_core)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.22731253.svg)](https://doi.org/10.5281/zenodo.22731253)
 [![CI Status](https://github.com/zephsystems/mopac_rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zephsystems/mopac_rs/actions/workflows/ci.yml)
-[![Language: Rust](https://img.shields.io/badge/Language-Rust%201.85%2B-orange.svg)]()
+[![Language: Rust](https://img.shields.io/badge/Language-Rust%201.88%2B-orange.svg)]()
 [![SIMD: AVX2 / AVX-512](https://img.shields.io/badge/Acceleration-AVX2%20%7C%20AVX--512-red.svg)]()
-[![GPU: Vulkan Compute](https://img.shields.io/badge/Compute-Vulkan%20%7C%20GDDR6%20VRAM-green.svg)]()
-[![Scrutiny Tests](https://img.shields.io/badge/Automated%20Tests-89%2F89%20Passed-brightgreen.svg)]()
+[![GPU: CUDA & Vulkan Slang AOT](https://img.shields.io/badge/Compute-CUDA%20%7C%20Vulkan%20(Slang%20AOT)-green.svg)]()
+[![Scrutiny Tests](https://img.shields.io/badge/Automated%20Tests-278%20Passed-brightgreen.svg)]()
 [![Python Bindings](https://img.shields.io/badge/PyO3-Python%203.8--3.14-blue.svg)]()
 
 <!-- Total Downloads -->
@@ -32,23 +32,25 @@ Every single module, parameter table, and integral calculation is empirically ve
 
 ## Quantum Born-Oppenheimer MD (`mopac_core::md`) — Live Electronic Polarization & Reactive Chemistry
 
-Starting in **`v0.3.0`**, `mopac_core::md` provides production Born-Oppenheimer Molecular Dynamics (`PM6-D3H4`, True-SoA ALPB & regularized $\mathcal{Cl}(4,1)$ COSMO solvation, analytical $\mathrm{Cl}(3,0)$ rotor `dcart` gradients, `NvtCsvr` canonical thermostat, `XlBomdK3` / `--features ml-guess` density predictors, automatic $O(N)$ `SP2 BCSR` crossover, and native Mol\* `.dcd`/`.mvs` + OVITO `.extxyz` exports).
+Starting in **`v0.2.1`**, `mopac_core::md` provides production Born-Oppenheimer Molecular Dynamics (`PM6-D3H4` with real coordination-dependent Grimme `D3-zero`, True-SoA ALPB & regularized $\mathcal{Cl}(4,1)$ COSMO solvation, analytical $\mathrm{Cl}(3,0)$ rotor `dcart` gradients, `NvtCsvr` canonical thermostat, `XlBomdK3` / `--features ml-guess` density predictors, automatic $O(N)$ `SP2 BCSR` crossover, and native Mol\* `.dcd`/`.mvs` + OVITO `.extxyz` exports).
 
 <p align="center">
-  <img src="assets/oxytocin_fase3_qcharge_movie.gif" alt="Oxytocin 1.0 ps Quantum BOMD — Real-Time Mulliken Charge Dynamics" width="760">
+  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/main/assets/oxytocin_fase3_qcharge_movie.gif" alt="Oxytocin 1.0 ps Quantum BOMD — Real-Time Mulliken Charge Dynamics" width="760">
 </p>
 
 <p align="center">
-  <img src="assets/oxytocin_fase3_quantum_render.png" alt="Oxytocin 1.0 ps Quantum BOMD 4-Panel Analysis vs xtb and Classical Force Fields" width="900">
+  <img src="https://raw.githubusercontent.com/zephsystems/mopac_rs/main/assets/oxytocin_fase3_quantum_render.png" alt="Oxytocin 1.0 ps Quantum BOMD 4-Panel Analysis vs xtb and Classical Force Fields" width="900">
 </p>
 
 ### Physics & Throughput Benchmark vs. `xtb` and `GROMACS 2026.3` (`AMBER99SB-ILDN`)
 
-Measured on Linux `x86_64` (AMD Ryzen 7 170, 8 threads, `dt = 0.5 fs`, `300 K`):
+> **Note on historical vs. current `D3Zero` measurements:** The table below preserves the comparative 1.0 ps / Crambin / SP2 study recorded with the former `PM6-DH+` dispersion alias. Re-measured Oxytocin (`136` at., `353` orb., `charge=+1`, true `D3Zero + N sp2`, `versorc-math 0.2.2`, `RUSTFLAGS="-C target-cpu=native" --features versor`, 8 threads, `dt=0.5 fs`): `50.91 ms/step` steady profile (`@3.09 SCF`), **`59.76 ms/step` median full `1.0 ps` (`121.40 s` wall, `44.6-45.6 C`, `0` pauses)**, `NVE` vacuum drift **`0.0732 meV/atom`**, and `NVE` `ALPB` drift **`0.3868 meV/atom`**. See [`RELEASE_DRAFT.md`](RELEASE_DRAFT.md) for the multi-topology `SP2` triplicate and `Asp-His` dielectric sweep.
 
-| Physical Test Event | `GROMACS 2026.3` (`amber99sb-ildn`) | `xtb v6.8.0` (`GFN2-xTB`) | `mopac_rs v0.3.0` (`PM6-D3H4`, Pure Rust) |
+Measured on Linux `x86_64` (8-core / 16-thread CPU with AVX2 + FMA, 8 threads, `dt = 0.5 fs`, `300 K`):
+
+| Physical Test Event | `GROMACS 2026.3` (`amber99sb-ildn`) | `xtb v6.8.0` (`GFN2-xTB`) | `mopac_rs v0.2.1` (historical DH+ table) |
 | :--- | :--- | :--- | :--- |
-| **Oxytocin 1.0 ps** (`136` at., `353` orb., S–S bridge) | `0.023 ms/step`; static charges (`Δq = 0.000 e`); dipole `28.27 ± 2.10 D` | `87.59 ms/step` (`GFN2 + MKL`) | **`62.35 ms/step`** steady (`74.78 ms` unthrottled ALPB Fase 3, faster than `xtb`); dynamic **`Δq(S1) = 0.456 e`**, **`Δq(S6) = 0.307 e`** (COSMO: `Δq = 0.321 / 0.212 e`, dipole `30.44 ± 6.63 D`) |
+| **Oxytocin 1.0 ps** (`136` at., `353` orb., S–S bridge) | `0.023 ms/step`; static charges (`Δq = 0.000 e`); dipole `28.27 ± 2.10 D` | `87.59 ms/step` (`GFN2 + BLAS`) | **`62.35 ms/step`** steady (`74.78 ms` unthrottled ALPB Phase 3, faster than `xtb`); dynamic **`Δq(S1) = 0.456 e`**, **`Δq(S6) = 0.307 e`** (COSMO: `Δq = 0.321 / 0.212 e`, dipole `30.44 ± 6.63 D`) |
 | **Asp–His Salt Bridge Proton Jump** (`54` at., `138` orb.) | `0.019 ms/step`; **impossible** — harmonic N–H bond locks proton at `1.035 Å` (`[0.992, 1.082] Å`) | — | **`12.95 ms/step`**; **spontaneous proton transfer at `t = 9.0 fs`** (`d(N–H): 1.042 -> 2.119 Å`, `d(O–H): 1.645 -> 0.910 Å`, Wiberg **`B(N–H): 0.7265 -> 0.0134`**, **`B(O–H): 0.1040 -> 0.8234`**) |
 | **Crambin `1CRN`** (`642` at., `1,653` orb., 3 S–S bridges) | `0.063 ms/step`; `RMSD = 0.650 Å`; `Δq(SG) = 0.000 e` | `4,615.6 ms/step` MD (vac, `shake=0`) | **`2,039.5 ms/step`** vac (**`2.26×` faster than `xtb`**) / `2,578.4 ms/step` COSMO; `Δq(SG) = 0.0230 e` in `5 fs` |
 | **Linear-Scaling SP2 BCSR** (`Ala_90` `2,256` orb. / `Ala_180` `4,506` orb.) | — | — | Automatic crossover (`>= 1,500` `sp` / `>= 2,000` `d`-orb): **`2.10×`** (`S4`) to **`13.58×`** (`S5`) solver speedup vs `faer` EVD (`|ΔE|/at <= 1.35e-9 kcal/mol`) |
@@ -61,8 +63,9 @@ Measured on Linux `x86_64` (AMD Ryzen 7 170, 8 threads, `dt = 0.5 fs`, `300 K`):
 * **Zero-Allocation Inner Loop Policy (`0 malloc`):** Pre-allocated reusable workspaces (`ScfWorkspace`, `UhfWorkspace`, `GradientWorkspace`, `CosmoState`, `IrcWorkspace`, `DrcWorkspace`, `MeciWorkspace`, `PbcWorkspace`) ensure zero heap allocations during iterative Roothaan-Hall / Pople-Nesbet SCF cycles and dual Pulay DIIS extrapolations.
 * **Dual Compute Backend:**
   - **CPU SIMD:** Vectorized AVX2 / FMA kernels with Rayon multi-threaded parallelism.
-  - **Universal GPU (Vulkan Compute):** Cross-vendor hardware acceleration supporting NVIDIA RTX, AMD Radeon, Intel Arc, and Apple Silicon (via MoltenVK) with dedicated DMA host-to-device GDDR6 VRAM batch management.
-* **Axiomatic Verification:** 89 automated scrutiny, unit, quantum theorem, and differential oracle tests validating physical invariance, rotation orthonormality, translational symmetry, and exact numerical parity against OpenMOPAC.
+  - **Universal GPU (`Slang AOT` → CUDA PTX/NVRTC + Vulkan SPIR-V):** Single-source `.slang` kernels compiled AOT to `.ptx` (CUDA-capable cloud and workstation GPUs with transparent NVRTC fallback) and `.spv` (cross-vendor Vulkan GPUs and MoltenVK when `VK_KHR_portability_enumeration` is available), accelerating monopole Coulomb (`use_nddo=False`) and `.cube` volumetric grids with adaptive memory tiers (`CUDA Pinned Async DMA`, `UnifiedMemory`, `DiscreteReBar`, `DiscreteStaged`) and automatic CPU SIMD fallback. Full NDDO SCF, gradients, BOMD, and batch workflows execute on CPU SIMD (emitting an explicit `UserWarning` when `use_gpu=True` is combined with `use_nddo=True`).
+  - **Note on macOS:** ARM macOS GPUs have no native Metal backend yet and no hardware `shaderFloat64`; `FP32` Vulkan runs when `MoltenVK` is installed, while `FP64` and hosts without `MoltenVK` fall back cleanly to CPU SIMD (`NEON`).
+* **Axiomatic Verification:** Automated scrutiny, unit, quantum theorem, and differential oracle tests validating physical invariance, rotation orthonormality, translational symmetry, and numerical parity against OpenMOPAC v23.2.5.
 
 ---
 
@@ -104,11 +107,9 @@ Measured on Linux `x86_64` (AMD Ryzen 7 170, 8 threads, `dt = 0.5 fs`, `300 K`):
 - **Adaptive Multi-Tier Escalation:** Automated converger pipeline achieving **100.0% convergence** across all benchmark sets.
 
 ### 5. Non-Covalent Corrections
-- **Grimme D3-BJ Empirical Dispersion:** Becke-Johnson rational damping ($s_6, s_8, a_1, a_2$) with exact analytical Cartesian gradients matching finite differences to $1.11 \times 10^{-11}\text{ kcal/(mol}\cdot\text{\AA)}$.
-- **PM6-DH+ and PM7 Dispersion:** Empirically parameterized dispersion corrections with analytical derivatives ($\nabla E_{\text{disp}} < 1.88 \times 10^{-11}\text{ kcal}/(\text{mol}\cdot\text{\AA})$ error).
-- **H4 Hydrogen Bonding:** Septic switching functions for covalent valence attenuation and 7th-order radial/angular polynomials ($D, A \in \{N, O\}$).
-- **Short-Range H-H Repulsion:** Continuous piecewise potential with exact analytical derivatives.
-- **Composite PM6-D3H4 Method:** Verbatim heat of formation parity on water dimer benchmark (**$-71.99024\text{ kcal/mol}$**).
+- PM6-D3H4 combines Grimme D3 zero damping, H4 hydrogen bonding and H-H repulsion. Select it with `method="PM6-D3H4"` or `method="PM6", dispersion="D3H4"` in Python, or with `--method PM6 --d3h4` in the CLI.
+- D3-zero and D3-BJ share coordination-dependent reference coefficients and analytic coordination derivatives. PM6-D3H4 uses the OpenMOPAC 23.2.5 parameters with $s_8=0$. H4 uses local numerical derivatives.
+- PM7 includes its own angular hydrogen-bond correction and analytic derivatives. Explicit `dispersion="PM6-DH+"` retains the earlier dispersion model.
 
 ### 6. COSMO Implicit Solvation & Analytical Nuclear Gradients
 - **Boundary Element Method (BEM):** Regular icosahedral sphere tessellations ($N=12, 42, 1082$, `dvfill`).
@@ -157,45 +158,14 @@ Measured on Linux `x86_64` (AMD Ryzen 7 170, 8 threads, `dt = 0.5 fs`, `300 K`):
 - **Nuclear Repulsion & Polarization:** Includes external core-charge energy $E_{\text{core-ext}} = \sum_A \sum_k \frac{Z_A Q_k}{\sqrt{R_{Ak}^2 + \rho_A^2}}$ and captures explicit solvent polarization (e.g. water dipole moment increases from $1.854\text{ D}$ to $2.049\text{ D}$ in the presence of an external test charge).
 - **Exact Analytical Nuclear Gradients:** Closed-form nuclear gradients $\nabla_A E_{\text{ext}}$ verified against central finite differences to within $< 10^{-5}\text{ eV/\AA}$ with zero translational drift.
 
-### 14. Python Bindings & Ecosystem Bridge (`mopac_py`)
-High-performance PyO3 bridge exposing the quantum chemical engine directly to Python for **RDKit**, **ASE** (Atomic Simulation Environment), and **PyTorch / TorchMD**:
-- **Zero-copy analytical gradients** directly returned as NumPy arrays or torch tensors.
-- **Vibrational Frequencies & Thermochemistry:** `mopac_py.frequencies(atoms, coords, method="AM1")` computing full normal modes, ZPVE, $H(T)$, $G(T)$, $C_p$, and $S^\circ$.
-- **AM1-BCC Charge Calculator:** `mopac_py.am1_bcc(atoms, coords)` returning raw Mulliken and refined BCC partial charges.
-- **MOZYME Linear Scaling:** `mopac_py.mozyme(atoms, coords, method="PM6")` for macromolecules.
-- **Direct RDKit Interoperability:** `mopac_py.from_rdkit(mol)` extracts atomic numbers and 3D conformer coordinates directly.
-- **Native ASE Calculator:** `mopac_py.MopacASECalculator` plugs directly into ASE dynamics (`BFGS`, `VelocityVerlet`, etc.).
-- **Differentiable PyTorch Potential (`TorchMD` / $\Delta$-ML):** `mopac_py.MopacPotential` as a native `torch.nn.Module` with custom autograd function (`mopac_py.MopacEnergyFunction`) for hybrid QM/MM and machine-learned force field training.
-- **Full parameterization control** (`method="PM6"`, `dispersion="D3-BJ"`, `cosmo_eps=78.4`, `use_nddo=True`).
+### 14. Language Guides: Rust Crates & Python Package
 
-```python
-import mopac_py
+Documentation is split cleanly by ecosystem so each registry stays focused and concise:
 
-# Water single-point calculation (PM6 + COSMO solvation + Grimme D3-BJ)
-atoms = [8, 1, 1]
-coords = [[0.0, 0.0, 0.0655], [0.0, 0.7571, -0.5205], [0.0, -0.7571, -0.5205]]
-res = mopac_py.calculate(atoms, coords, method="PM6", dispersion="D3-BJ", cosmo_eps=78.4)
+- **Rust crates (`mopac_core`, `mopac_gpu`, `mopac` CLI):** See [`README_CRATES.md`](https://github.com/zephsystems/mopac_rs/blob/main/README_CRATES.md) and [docs.rs/mopac_core](https://docs.rs/mopac_core).
+- **Python bindings (`mopac-py` on PyPI):** See [`README_PYPI.md`](https://github.com/zephsystems/mopac_rs/blob/main/README_PYPI.md) for installation extras, the full capability matrix, executable recipes (`Molecule`, `QuantumSession`, `calculate_batch`, `mozyme`, `bomd`, `.cube`/Mol*, `MopacPotential`), PEP 561 typing, and unit/backend conventions.
 
-print(f"Total Energy: {res.total_energy_ev:.6f} eV")
-print(f"Heat of Formation: {res.heat_of_formation_kcal:.3f} kcal/mol")
-print(f"Dipole: {res.dipole_debye[3]:.3f} Debye")
-print(f"Mulliken Charges: {res.mulliken_charges}")
-print(f"Gradients (eV/A): {res.gradients_ev_angstrom}")
-
-# AM1-BCC atomic partial charges
-bcc = mopac_py.am1_bcc(atoms, coords)
-print(f"AM1-BCC Charges: {bcc.bcc_charges}")
-
-# Vibrational frequencies and thermochemistry (298.15 K, 1 atm)
-vib = mopac_py.frequencies(atoms, coords, method="AM1")
-print(f"Vibrational Frequencies (cm^-1): {vib.vibrational_frequencies_cm1}")
-print(f"ZPVE: {vib.zpve_kcal_mol:.3f} kcal/mol")
-print(f"Standard Entropy S^o: {vib.thermo.entropy_total_cal_k_mol:.3f} cal/(mol*K)")
-
-# Geometry optimization (L-BFGS)
-opt = mopac_py.optimize(atoms, coords, method="PM6", max_cycles=50)
-print(f"Optimized Energy: {opt.final_energy_ev:.6f} eV (Converged: {opt.converged})")
-```
+Run `mopac --tree` in the terminal (or `mopac_py.catalog()` in Python) to print the live capability tree.
 
 ### 15. UCSF ChimeraX Extension (`integrations/chimerax`)
 Interactive visual molecular modeling plugin for **UCSF ChimeraX 1.8+**:
@@ -212,9 +182,9 @@ A key architectural insight in quantum chemistry is the trade-off between **SIMD
 * **Small-to-Medium Molecules ($N < 150$ atoms):**
   - Evaluated on the **CPU SIMD (AVX2 / FMA + Rayon)** backend.
   - With zero PCIe/DMA overhead and sub-millisecond execution times ($< 1\text{ -- }10\text{ ms}$ per SCF cycle), CPU execution strictly outperforms GPU dispatch for single molecules.
-* **Macromolecules & Batched Screening ($N > 200$ atoms or $M \ge 300$ conformations):**
-  - Evaluated on the **Universal Vulkan GPU** backend.
-  - Pipelined host-to-device asynchronous GDDR6 memory transfers saturate thousands of FP32/FP64 GPU shader compute cores, amortizing Vulkan command buffer submission latency and delivering order-of-magnitude throughput scaling for high-throughput virtual screening (HTVS) and macromolecular assemblies.
+* **Monopole Coulomb & Volumetric Grids on GPU (`N > 200` atoms or batched screening):**
+  - Dispatched via the **Universal Slang AOT GPU** backend (`CUDA` PTX/NVRTC or `Vulkan` SPIR-V) with device-adaptive memory tiers (`UnifiedMemory`, `DiscreteReBar`, `DiscreteStaged`, or pinned async DMA on CUDA), amortizing command submission latency across large pairwise Coulomb matrices (`use_nddo=False`) and 3D `.cube` grids.
+  - Full NDDO SCF (`use_nddo=True`), analytical gradients, BOMD, and batch workflows execute on CPU SIMD (`AVX2`/`FMA`/`NEON` + Rayon) in `v0.2.1`.
 
 ---
 
@@ -257,13 +227,14 @@ Options:
       --static, --polar  Calculate finite-field polarizability and NLO hyperpolarizability tensors
       --mozyme           Enable MOZYME localized molecular orbital linear-scaling SCF (O(N))
       --pbc              Enable Periodic Boundary Conditions (PBC) Bloch SCF & band structure
-      --gpu              Enable Vulkan GPU compute acceleration
+      --gpu              Enable universal GPU compute acceleration (CUDA / Vulkan)
       --fp32             Use FP32 single-precision GPU pipeline
       --eps <EPS>        Solvent dielectric constant for COSMO implicit solvation (e.g. 78.4)
       --disp <DISP>      Empirical dispersion model (pm6-dh+, pm7)
       --d3h4             Enable D3H4 composite correction (dispersion, H4, H-H repulsion)
       --1scf             Force single-point calculation (1SCF)
       --threads <N>      Number of Rayon worker threads
+      --tree             Print static catalog tree of Hamiltonians, workflows, and exporters and exit
   -o, --output <FILE>    Custom output report file path (.out)
       --arc <FILE>       Custom archive file path (.arc)
   -h, --help             Print help
@@ -333,28 +304,30 @@ Empirically measured single-thread performance benchmarks (`crates/mopac_core/be
 
 | Benchmark Target | System & Physical Setup | Mean Execution Time | Effective Throughput |
 | :--- | :--- | :---: | :---: |
-| `scf/rhf_am1_water` | Water ($H_2O$), AM1 RHF converged SCF | **$39.8\text{ }\mu\text{s}$** | ~25,000 SCF / sec |
-| `boron/bh3_pm6_scf` | Borane ($BH_3$), PM6 RHF converged SCF | **$68.8\text{ }\mu\text{s}$** | ~14,500 SCF / sec |
-| `uhf/ch3_radical_am1_doublet` | Methyl radical ($CH_3^\bullet$), AM1 UHF Doublet | **$177.2\text{ }\mu\text{s}$** | ~5,600 UHF SCF / sec |
-| `cosmo/dielectric_gradients_water` | Solvated $H_2O$ COSMO analytical gradients | **$71.5\text{ }\mu\text{s}$** | ~14,000 evaluations / sec |
+| `scf/rhf_am1_water` | Water ($H_2O$), AM1 RHF converged SCF | **$37.8\text{ }\mu\text{s}$** | ~26,400 SCF / sec |
+| `boron/bh3_pm6_scf` | Borane ($BH_3$), PM6 RHF converged SCF | **$46.0\text{ }\mu\text{s}$** | ~21,700 SCF / sec |
+| `uhf/ch3_radical_am1_doublet` | Methyl radical ($CH_3^\bullet$), AM1 UHF Doublet | **$158.0\text{ }\mu\text{s}$** | ~6,300 UHF SCF / sec |
+| `cosmo/dielectric_gradients_water` | Solvated $H_2O$ COSMO regularized `fine_elements` gradients | **$640.4\text{ }\mu\text{s}$** | ~1,560 evaluations / sec |
+| `cosmo/cavity_aspirin` | Aspirin ($C_9H_8O_4$) regularized $\mathcal{Cl}(4,1)$ COSMO cavity | **$1.81\text{ ms}$** | ~550 evaluations / sec |
 
 ---
 
 ## Technical Documentation
 
 Detailed mathematical derivations, Fortran audits, and GPU specifications:
-- [**Translation Manifesto**](explanations/TRANSLATION_MANIFESTO.md)
-- [**Fortran Codebase Audit & DOP Feasibility**](explanations/01_FORTRAN_CODEBASE_AUDIT_AND_DOP_FEASIBILITY.md)
-- [**Universal GPU Acceleration (Vulkan Compute / WGPU)**](explanations/02_UNIVERSAL_GPU_ACCELERATION_VULKAN_WGPU.md)
-- [**Strict Testing & Verification Policy**](explanations/03_STRICT_TESTING_AND_VERIFICATION_POLICY.md)
-- [**Engineering Record & Physical Constants Audit**](explanations/04_TRANSLATION_DEVLOG_AND_PHYSICAL_CONSTANTS_AUDIT.md)
-- [**Vulkan GPU Acceleration & Level Shifting**](explanations/05_VULKAN_GPU_ACCELERATION_AND_LEVEL_SHIFTING.md)
-- [**Volumetric Interoperability (Mol*, PDB B-Factors & Gaussian Cubes)**](explanations/06_VOLUMETRIC_INTEROP_CUBE_PDB_MOLSTAR_AUDIT.md)
-- [**Hardware Acceleration & Performance Audit (AVX2 vs Vulkan)**](explanations/07_MOPAC_RS_HARDWARE_ACCELERATION_AND_PERFORMANCE_AUDIT.md)
-- [**v0.2.0 Architectural Remediation, Performance Engine & Precision Audit**](explanations/08_V020_ARCHITECTURAL_REMEDIATION_AND_PERFORMANCE_ENGINE.md)
-- [**Cl(3,0) Rotor Basis Crossover Audit with `versorc-math`**](explanations/09_VERSORC_MATH_CROSSOVER_AUDIT.md)
-- [**Full BOMD + Hybrid `faer`/SP2 Pipeline Summary & Reproducibility Guide**](explanations/10_BOMD_AND_SP2_PIPELINE_SUMMARY.md)
-- [**Comparative Quantum vs. Classical Benchmark (`GROMACS 2026.3`, `xtb`, `mopac_rs`)**](explanations/11_GROMACS_VS_QUANTUM_BENCHMARK.md)
+- [**Translation Manifesto**](https://github.com/zephsystems/mopac_rs/blob/main/explanations/TRANSLATION_MANIFESTO.md)
+- [**Fortran Codebase Audit & DOP Feasibility**](https://github.com/zephsystems/mopac_rs/blob/main/explanations/01_FORTRAN_CODEBASE_AUDIT_AND_DOP_FEASIBILITY.md)
+- [**Universal GPU Acceleration (Vulkan Compute / WGPU)**](https://github.com/zephsystems/mopac_rs/blob/main/explanations/02_UNIVERSAL_GPU_ACCELERATION_VULKAN_WGPU.md)
+- [**Strict Testing & Verification Policy**](https://github.com/zephsystems/mopac_rs/blob/main/explanations/03_STRICT_TESTING_AND_VERIFICATION_POLICY.md)
+- [**Engineering Record & Physical Constants Audit**](https://github.com/zephsystems/mopac_rs/blob/main/explanations/04_TRANSLATION_DEVLOG_AND_PHYSICAL_CONSTANTS_AUDIT.md)
+- [**Vulkan GPU Acceleration & Level Shifting**](https://github.com/zephsystems/mopac_rs/blob/main/explanations/05_VULKAN_GPU_ACCELERATION_AND_LEVEL_SHIFTING.md)
+- [**Volumetric Interoperability (Mol*, PDB B-Factors & Gaussian Cubes)**](https://github.com/zephsystems/mopac_rs/blob/main/explanations/06_VOLUMETRIC_INTEROP_CUBE_PDB_MOLSTAR_AUDIT.md)
+- [**Hardware Acceleration & Performance Audit (AVX2 vs Vulkan)**](https://github.com/zephsystems/mopac_rs/blob/main/explanations/07_MOPAC_RS_HARDWARE_ACCELERATION_AND_PERFORMANCE_AUDIT.md)
+- [**v0.2.0 Architectural Remediation, Performance Engine & Precision Audit**](https://github.com/zephsystems/mopac_rs/blob/main/explanations/08_V020_ARCHITECTURAL_REMEDIATION_AND_PERFORMANCE_ENGINE.md)
+- [**Cl(3,0) Rotor Basis Crossover Audit with `versorc-math`**](https://github.com/zephsystems/mopac_rs/blob/main/explanations/09_VERSORC_MATH_CROSSOVER_AUDIT.md)
+- [**Full BOMD + Hybrid `faer`/SP2 Pipeline Summary & Reproducibility Guide**](https://github.com/zephsystems/mopac_rs/blob/main/explanations/10_BOMD_AND_SP2_PIPELINE_SUMMARY.md)
+- [**Comparative Quantum vs. Classical Benchmark (`GROMACS 2026.3`, `xtb`, `mopac_rs`)**](https://github.com/zephsystems/mopac_rs/blob/main/explanations/11_GROMACS_VS_QUANTUM_BENCHMARK.md)
+- [**Universal GPU Architecture (`Slang AOT`: CUDA PTX/NVRTC + Vulkan SPIR-V)**](https://github.com/zephsystems/mopac_rs/blob/main/explanations/12_CLOUD_GPU_SLANG_AOT_ROADMAP.md)
 
 ---
 
@@ -368,16 +341,16 @@ If you use `mopac_rs` in your academic research, benchmarks, or software, please
   title = {{MOPAC\_RS: Modern High-Performance Semi-Empirical Quantum Chemistry Engine in Rust}},
   year = {2026},
   publisher = {Zenodo},
-  version = {0.3.0},
+  version = {0.2.1},
   doi = {10.5281/zenodo.22731253},
   url = {https://github.com/zephsystems/mopac_rs}
 }
 ```
 
-Direct metadata is also available in [`CITATION.cff`](CITATION.cff).
+Direct metadata is also available in [`CITATION.cff`](https://github.com/zephsystems/mopac_rs/blob/main/CITATION.cff).
 
 ---
 
 ## License
 
-Distributed under the **Apache License Version 2.0 (Apache-2.0)**. See [`LICENSE`](LICENSE) for complete details.
+Distributed under the **Apache License Version 2.0 (Apache-2.0)**. See [`LICENSE`](https://github.com/zephsystems/mopac_rs/blob/main/LICENSE) for complete details.

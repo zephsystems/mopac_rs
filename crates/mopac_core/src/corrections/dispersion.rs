@@ -19,6 +19,8 @@ pub enum DispersionModel {
     Pm7,
     /// Grimme D3 dispersion with Becke-Johnson rational damping (Grimme et al. 2011/2012)
     D3Bj,
+    /// PM6-D3H4 zero-damping dispersion component.
+    D3Zero,
 }
 
 impl DispersionModel {
@@ -28,6 +30,7 @@ impl DispersionModel {
         match self {
             Self::Pm6DhPlus => 20.0,
             Self::Pm7 => 15.450118,
+            Self::D3Zero => 22.,
             Self::D3Bj => 14.0,
         }
     }
@@ -38,6 +41,7 @@ impl DispersionModel {
         match self {
             Self::Pm6DhPlus => 1.04,
             Self::Pm7 => 1.226593,
+            Self::D3Zero => 1.18,
             Self::D3Bj => 1.0,
         }
     }
@@ -48,6 +52,7 @@ impl DispersionModel {
         match self {
             Self::Pm6DhPlus => 0.89,
             Self::Pm7 => 2.286419,
+            Self::D3Zero => 0.88,
             Self::D3Bj => 1.0,
         }
     }
@@ -173,6 +178,13 @@ pub fn diatomic_dispersion_parameters(
 /// Compute empirical dispersion energy in kcal/mol matching OpenMOPAC `PM6_DH_Disp`.
 #[allow(clippy::needless_range_loop)]
 pub fn compute_dispersion_energy(batch: &MolecularBatch, model: DispersionModel) -> f64 {
+    if matches!(model, DispersionModel::D3Zero | DispersionModel::D3Bj) {
+        return super::d3::evaluate(
+            batch,
+            model == DispersionModel::D3Bj,
+            &mut vec![[0.; 3]; batch.natoms],
+        );
+    }
     let natoms = batch.natoms;
     let alpha = model.alpha();
     let s = model.s();
@@ -244,18 +256,7 @@ pub fn compute_dispersion_energy(batch: &MolecularBatch, model: DispersionModel)
                 let rij = rij_angstrom * 0.1; // in nm
 
                 if rij > 1e-6 {
-                    let e_pair = if model == DispersionModel::D3Bj {
-                        let s6 = 1.0;
-                        let s8 = 1.009;
-                        let a1 = 0.538;
-                        let a2_nm = 0.233;
-                        let r_cut6 = (a1 * r0_ab + a2_nm).powi(6);
-                        let r_cut8 = (a1 * r0_ab + a2_nm).powi(8);
-                        let c8_ab = 3.0 * c6_ab * r0_ab.powi(2);
-                        let term6 = s6 * c6_ab / (rij.powi(6) + r_cut6);
-                        let term8 = s8 * c8_ab / (rij.powi(8) + r_cut8);
-                        (term6 + term8) / (1000.0 * 4.184)
-                    } else {
+                    let e_pair = {
                         let damp = 1.0 / (1.0 + (-alpha * (rij / (s * r0_ab) - 1.0)).exp());
                         (c6_ab / rij.powi(6)) * damp / (1000.0 * 4.184)
                     };
@@ -266,6 +267,11 @@ pub fn compute_dispersion_energy(batch: &MolecularBatch, model: DispersionModel)
     }
 
     e_disp_tot * cscale
+        + if model == DispersionModel::Pm7 {
+            super::pm7::evaluate(batch, &mut vec![[0.; 3]; natoms])
+        } else {
+            0.
+        }
 }
 
 /// Compute empirical dispersion energy and analytical Cartesian gradients in kcal/mol and kcal/(mol * A).
@@ -275,6 +281,9 @@ pub fn compute_dispersion_energy_and_gradients(
     model: DispersionModel,
     gradients: &mut [[f64; 3]],
 ) -> f64 {
+    if matches!(model, DispersionModel::D3Zero | DispersionModel::D3Bj) {
+        return super::d3::evaluate(batch, model == DispersionModel::D3Bj, gradients);
+    }
     let natoms = batch.natoms;
     assert_eq!(gradients.len(), natoms);
 
@@ -349,28 +358,7 @@ pub fn compute_dispersion_energy_and_gradients(
                 if rij_angstrom > 1e-6 {
                     let rij = rij_angstrom * 0.1; // in nm
 
-                    let (e_pair, de_d_rij_nm) = if model == DispersionModel::D3Bj {
-                        let s6 = 1.0;
-                        let s8 = 1.009;
-                        let a1 = 0.538;
-                        let a2_nm = 0.233;
-                        let r_cut6 = (a1 * r0_ab + a2_nm).powi(6);
-                        let r_cut8 = (a1 * r0_ab + a2_nm).powi(8);
-                        let c8_ab = 3.0 * c6_ab * r0_ab.powi(2);
-
-                        let term6 = s6 * c6_ab / (rij.powi(6) + r_cut6);
-                        let term8 = s8 * c8_ab / (rij.powi(8) + r_cut8);
-                        let ep = (term6 + term8) / (1000.0 * 4.184);
-
-                        // Derivative d(E_pair)/d(rij_nm):
-                        // Note E_pair is attractive (-ep), so dE/dr = + d(ep)/dr
-                        let deriv = cscale
-                            * (s6 * 6.0 * c6_ab * rij.powi(5) / (rij.powi(6) + r_cut6).powi(2)
-                                + s8 * 8.0 * c8_ab * rij.powi(7) / (rij.powi(8) + r_cut8).powi(2))
-                            / (1000.0 * 4.184);
-
-                        (ep, deriv)
-                    } else {
+                    let (e_pair, de_d_rij_nm) = {
                         let exp_term = (-alpha * (rij / (s * r0_ab) - 1.0)).exp();
                         let damp = 1.0 / (1.0 + exp_term);
                         let inv_r6 = 1.0 / rij.powi(6);
@@ -405,4 +393,9 @@ pub fn compute_dispersion_energy_and_gradients(
     }
 
     e_disp_tot * cscale
+        + if model == DispersionModel::Pm7 {
+            super::pm7::evaluate(batch, gradients)
+        } else {
+            0.
+        }
 }

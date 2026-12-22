@@ -1,0 +1,28 @@
+{
+  "metadata": {
+    "date": "2026-12-21",
+    "version": "0.2.1",
+    "versorc_math_version": "0.2.2",
+    "threads": 8,
+    "replicates": 3,
+    "peak_temp_c_range": [57.2, 59.0],
+    "notes": "Idealized explicit-hydrogen polypeptides; Ser_alpha_78 is included as a collapsed-gap safety-latch control."
+  },
+  "medium_regime": [
+    {"name": "Ala_alpha_90", "motif": "alpha-helix (hydrophobic)", "atoms": 903, "orbitals": 2256, "gap_ev": 6.03, "block_nnz_pct": 22.6, "evd_ms_mean": 997.4, "evd_ms_sd": 7.3, "sp2_ms_mean": 438.7, "sp2_ms_sd": 6.0, "sp2_iters": 25, "sp2_converged": true, "solver_speedup": 2.27, "faer_scf_ms": 18052.6, "sp2_scf_ms": 10249.8, "scf_speedup": 1.76, "de_kcal_per_atom": 5.83e-10},
+    {"name": "Ala_310_90", "motif": "3_10-helix (hydrophobic)", "atoms": 903, "orbitals": 2256, "gap_ev": 6.96, "block_nnz_pct": 19.9, "evd_ms_mean": 923.7, "evd_ms_sd": 11.5, "sp2_ms_mean": 314.2, "sp2_ms_sd": 10.9, "sp2_iters": 23, "sp2_converged": true, "solver_speedup": 2.94, "faer_scf_ms": 18062.7, "sp2_scf_ms": 7672.9, "scf_speedup": 2.35, "de_kcal_per_atom": 7.97e-10},
+    {"name": "Ser_beta_78", "motif": "beta-strand (polar -OH)", "atoms": 861, "orbitals": 2268, "gap_ev": 10.06, "block_nnz_pct": 12.2, "evd_ms_mean": 1001.4, "evd_ms_sd": 51.8, "sp2_ms_mean": 129.4, "sp2_ms_sd": 0.5, "sp2_iters": 21, "sp2_converged": true, "solver_speedup": 7.74, "faer_scf_ms": 18783.3, "sp2_scf_ms": 5026.8, "scf_speedup": 3.74, "de_kcal_per_atom": 4.37e-10},
+    {"name": "Ala_beta_90", "motif": "beta-strand (hydrophobic)", "atoms": 903, "orbitals": 2256, "gap_ev": 8.98, "block_nnz_pct": 11.1, "evd_ms_mean": 1186.8, "evd_ms_sd": 161.3, "sp2_ms_mean": 118.1, "sp2_ms_sd": 2.6, "sp2_iters": 21, "sp2_converged": true, "solver_speedup": 10.05, "faer_scf_ms": 17245.7, "sp2_scf_ms": 4593.7, "scf_speedup": 3.75, "de_kcal_per_atom": 1.31e-10},
+    {"name": "Ser_alpha_78", "motif": "collapsed-gap control (unrelaxed)", "atoms": 861, "orbitals": 2268, "gap_ev": 0.01, "block_nnz_pct": 2.2, "evd_ms_mean": 1134.2, "evd_ms_sd": 92.0, "sp2_ms_mean": null, "sp2_ms_sd": null, "sp2_iters": 40, "sp2_converged": false, "solver_speedup": null, "faer_scf_ms": 102295.1, "sp2_scf_ms": 107081.1, "scf_speedup": 0.96, "de_kcal_per_atom": 2.49e-11}
+  ],
+  "large_regime": [
+    {"name": "Ala_alpha_180", "motif": "alpha-helix (hydrophobic)", "atoms": 1803, "orbitals": 4506, "gap_ev": 5.95, "block_nnz_pct": 11.7, "evd_ms_mean": 12817.6, "evd_ms_sd": 442.5, "sp2_ms_mean": 875.5, "sp2_ms_sd": 4.3, "sp2_iters": 23, "sp2_converged": true, "solver_speedup": 14.64, "sp2_scf_ms": 33555.5, "sp2_scf_iters": 14},
+    {"name": "Ser_beta_155", "motif": "beta-strand (polar -OH)", "atoms": 1708, "orbitals": 4501, "gap_ev": 10.06, "block_nnz_pct": 6.3, "evd_ms_mean": 13492.7, "evd_ms_sd": 451.5, "sp2_ms_mean": 374.9, "sp2_ms_sd": 28.9, "sp2_iters": 24, "sp2_converged": true, "solver_speedup": 35.99, "sp2_scf_ms": 24938.8, "sp2_scf_iters": 13},
+    {"name": "Ala_beta_180", "motif": "beta-strand (hydrophobic)", "atoms": 1803, "orbitals": 4506, "gap_ev": 8.98, "block_nnz_pct": 5.6, "evd_ms_mean": 12777.6, "evd_ms_sd": 272.7, "sp2_ms_mean": 277.2, "sp2_ms_sd": 3.9, "sp2_iters": 23, "sp2_converged": true, "solver_speedup": 46.10, "sp2_scf_ms": 22827.8, "sp2_scf_iters": 13}
+  ],
+  "asp_his_dielectric_sweep": [
+    {"environment": "Vacuum (gas phase)", "epsilon": 1.0, "first_transfer_fs": 9.0, "time_on_od2_pct": 97.0, "final_d_nh_a": 2.267, "final_d_oh_a": 0.897},
+    {"environment": "Protein-pocket proxy (ALPB)", "epsilon": 4.0, "first_transfer_fs": null, "time_on_od2_pct": 0.0, "final_d_nh_a": 1.072, "final_d_oh_a": 1.774},
+    {"environment": "Bulk water (ALPB)", "epsilon": 78.4, "first_transfer_fs": null, "time_on_od2_pct": 0.0, "final_d_nh_a": 1.008, "final_d_oh_a": 4.031}
+  ]
+}

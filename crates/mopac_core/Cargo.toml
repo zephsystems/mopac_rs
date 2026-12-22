@@ -2,20 +2,20 @@
 name = "mopac_core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 description = "High-performance Data-Oriented semi-empirical quantum chemistry core engine in Rust"
-readme = "../../README.md"
+readme = "../../README_CRATES.md"
 
 [dependencies]
 rayon = "1.10"
 rand_chacha = "0.3"
 rand_core = "0.6"
 faer = { version = "0.24", default-features = false, features = ["std", "rayon", "linalg"] }
-versorc-math = { path = "../../../versorc/00_versorc-math", optional = true }
+versorc-math = { version = "0.2.2", optional = true }
 
 [features]
 default = []
@@ -32,4 +32,8 @@ harness = false
 [[bench]]
 name = "versor_crossover"
 harness = false
+required-features = ["versor"]
+
+[[example]]
+name = "sp2_triplicate_audit"
 required-features = ["versor"]

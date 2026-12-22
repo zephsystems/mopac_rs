@@ -118,6 +118,26 @@ pub fn export_mvs_trajectory_scene(
     active_site_residues: &[(&str, i32)],
     backbone_opacity: f64,
 ) -> Result<String, String> {
+    export_mvs_trajectory_scene_with_format(
+        topology_filename,
+        topology_format,
+        trajectory_filename,
+        "dcd",
+        active_site_residues,
+        backbone_opacity,
+    )
+}
+
+/// Export a MolViewSpec (MVS v1.8) declarative JSON scene binding a topology file (`.pdb` / `.cif` /
+/// `.gro` / `.psf`) with a binary coordinate trajectory (`"dcd"`, `"xtc"`, or `"trr"`).
+pub fn export_mvs_trajectory_scene_with_format(
+    topology_filename: &str,
+    topology_format: &str,
+    trajectory_filename: &str,
+    trajectory_format: &str,
+    active_site_residues: &[(&str, i32)],
+    backbone_opacity: f64,
+) -> Result<String, String> {
     if topology_filename.trim().is_empty() {
         return Err("Topology filename cannot be empty in MVS trajectory scene".to_string());
     }
@@ -127,11 +147,22 @@ pub fn export_mvs_trajectory_scene(
 
     let topo_fmt = topology_format.to_ascii_lowercase();
     let valid_topo_fmt = match topo_fmt.as_str() {
-        "pdb" | "cif" | "mmcif" | "psf" => topo_fmt.as_str(),
+        "pdb" | "cif" | "mmcif" | "psf" | "gro" => topo_fmt.as_str(),
         _ => {
             return Err(format!(
                 "Unsupported topology format '{}' for MVS trajectory scene",
                 topology_format
+            ));
+        }
+    };
+
+    let traj_fmt = trajectory_format.to_ascii_lowercase();
+    let valid_traj_fmt = match traj_fmt.as_str() {
+        "dcd" | "xtc" | "trr" => traj_fmt.as_str(),
+        _ => {
+            return Err(format!(
+                "Unsupported trajectory format '{}' for MVS trajectory scene (expected dcd, xtc, or trr)",
+                trajectory_format
             ));
         }
     };
@@ -178,7 +209,7 @@ pub fn export_mvs_trajectory_scene(
           {{
             "kind": "parse",
             "params": {{
-              "format": "dcd"
+              "format": "{valid_traj_fmt}"
             }},
             "children": [
               {{

@@ -21,8 +21,8 @@ publish_crate() {
             return 1
         fi
     fi
-    echo "Waiting 20 seconds for crates.io index to settle..."
-    sleep 20
+    echo "Waiting 30 seconds for crates.io index to settle..."
+    sleep 30
 }
 
 publish_crate "mopac_core" "$@"

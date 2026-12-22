@@ -1,6 +1,6 @@
 # Benchmark Comparativo: Capacidad Física vs. Costo Computacional (`GROMACS 2026.3 / AMBER99SB-ILDN` vs. `mopac-rs + versorc-math` vs. `xtb`)
 
-> **Hardware y entorno:** Linux `x86_64`, AMD Ryzen 7 170 (8 núcleos / 16 hilos, AVX2 + FMA), 8 hilos de cómputo (`-nt 8` / `RAYON_NUM_THREADS=8` / `OMP_NUM_THREADS=8`).  
+> **Hardware y entorno:** Linux `x86_64` (8 núcleos / 16 hilos, AVX2 + FMA), 8 hilos de cómputo (`-nt 8` / `RAYON_NUM_THREADS=8` / `OMP_NUM_THREADS=8`).  
 > **Motores medidos empíricamente (cero datos simulados):**
 > - **Clásico:** `GROMACS 2026.3` (`conda-forge`, `AVX2_256`) con campo de fuerzas `amber99sb-ildn.ff`, `dt = 0.5 fs`, termostato `V-rescale` a `300 K` ($\tau = 20\text{ fs}$).
 > - **Cuántico (`mopac-rs` + `versorc-math`):** `PM6-D3H4` (`--features versor`, `RUSTFLAGS="-C target-cpu=native"`), `Cl3Rotor` `dcart`, COSMO $\mathcal{Cl}(4,1)$ regularizado, `NvtCsvr` (`300 K`, $\tau = 20\text{ fs}$), `XlBomdK3` y dispatcher automático `faer` / `SP2 BCSR` (`sp2_crossover_orbs = 1500`, `tau = 1e-8`).

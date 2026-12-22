@@ -153,7 +153,7 @@ pub fn compute_h4_energy(batch: &MolecularBatch, params: &H4Parameters) -> f64 {
                 let rih = batch.distance(i, h);
                 let rjh = batch.distance(j, h);
 
-                if rih < 1e-12 || rjh < 1e-12 {
+                if rih.min(rjh) > 1.15 || rih < 1e-12 || rjh < 1e-12 {
                     continue;
                 }
 
@@ -524,7 +524,7 @@ pub fn compute_h4_energy_and_gradients(
         for &h in &h_atoms {
             let rih = batch.distance(i, h);
             let rjh = batch.distance(j, h);
-            if rih < 1e-12 || rjh < 1e-12 {
+            if rih.min(rjh) > 1.15 || rih < 1e-12 || rjh < 1e-12 {
                 continue;
             }
             let dot = (batch.x[i] - batch.x[h]) * (batch.x[j] - batch.x[h])

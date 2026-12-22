@@ -5,7 +5,6 @@
 //! $V^{-1/2} (V^{-1/2})^T = V^{-1}$.
 
 use crate::types::AlignedMatrix;
-use faer::Par;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::factor::{
     LltError, LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
@@ -39,7 +38,7 @@ pub fn cholesky_decompose(a: &mut AlignedMatrix<f64>) -> Result<(), MetricDefini
     assert_eq!(a.cols, n, "Matrix must be square");
 
     if n >= 48 {
-        let par = if n >= 128 { Par::rayon(0) } else { Par::Seq };
+        let par = crate::threading::faer_par(n, 128);
         let mut a_mut = MatMut::from_row_major_slice_mut(&mut a.data[..], n, n);
         let req = cholesky_in_place_scratch::<f64>(n, par, Default::default());
         let mut buf = MemBuffer::new(req);

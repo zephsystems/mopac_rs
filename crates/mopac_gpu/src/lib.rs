@@ -1,6 +1,6 @@
 //! # `mopac_gpu`
 //!
-//! High-performance direct Vulkan compute engine for MOPAC_RS.
+//! Universal GPU compute engine (Slang AOT: CUDA PTX/NVRTC + Vulkan SPIR-V) for MOPAC_RS.
 //!
 //! Licensed under the Apache License, Version 2.0 (the "License").
 //! Provides hardware-accelerated two-center two-electron Coulomb repulsion,
@@ -11,6 +11,7 @@ pub mod core_repulsion;
 pub mod coulomb;
 pub mod coulomb_fp32;
 pub mod cube;
+pub mod universal;
 
 pub use context::{
     GpuMemoryArchitecture, GpuMemoryInfo, VulkanContext, VulkanDeviceInfo, VulkanError,
@@ -22,3 +23,11 @@ pub use coulomb_fp32::{
     GpuCoulombCalculatorFP32, GpuWorkspaceFP32,
 };
 pub use cube::{AtomDataGpu, GpuCubeEvaluator};
+#[cfg(feature = "cuda")]
+pub use universal::MopacSlangKernel;
+pub use universal::{
+    ComputeBackendKind, ComputeDeviceCapabilities, DeviceMemoryTier,
+    UniversalBatchDeviceMemoryManager, UniversalCoreRepulsionCalculator,
+    UniversalCoulombCalculator, UniversalCoulombCalculatorFP32, UniversalCubeEvaluator,
+    UniversalGpuBackend, UniversalGpuContext,
+};

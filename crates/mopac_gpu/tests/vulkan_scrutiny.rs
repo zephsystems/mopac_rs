@@ -265,7 +265,7 @@ fn test_scrutiny_vulkan_gpu_coulomb_matrix_fp32_parity() {
     );
 }
 
-/// Scrutiny Test: GDDR6 Dedicated Device-Local VRAM Manager DMA Transfer.
+/// Scrutiny Test: Dedicated Device-Local VRAM Manager DMA Transfer.
 #[test]
 fn test_scrutiny_vulkan_gpu_gddr6_batch_manager() {
     use mopac_gpu::{AtomGpuFP32, GpuBatchVramManager};
@@ -276,7 +276,7 @@ fn test_scrutiny_vulkan_gpu_gddr6_batch_manager() {
     };
 
     let mut vram_mgr = GpuBatchVramManager::allocate(Arc::clone(&ctx), 1024)
-        .expect("Failed to allocate GDDR6 VRAM manager");
+        .expect("Failed to allocate device-local VRAM manager");
 
     let atoms = vec![
         AtomGpuFP32 {
@@ -301,18 +301,18 @@ fn test_scrutiny_vulkan_gpu_gddr6_batch_manager() {
 
     vram_mgr
         .upload_batch_to_gddr6(&atoms, 0)
-        .expect("Failed to upload batch to GDDR6 VRAM");
+        .expect("Failed to upload batch to device-local VRAM");
 
     println!(
-        "[OK] Uploaded {} atoms to GDDR6 Device-Local VRAM via DMA copy!",
+        "[OK] Uploaded {} atoms to Device-Local VRAM via DMA copy!",
         atoms.len()
     );
 }
 
-/// Scrutiny Test 5: GDDR6 Dedicated Device-Local VRAM Batch Pipelining & Parity.
+/// Scrutiny Test 5: Dedicated Device-Local VRAM Batch Pipelining & Parity.
 ///
 /// Evaluates multiple distinct molecular geometries (Water and Methane) packed contiguously
-/// in dedicated GDDR6 VRAM within a single compute queue submission, with zero CPU synchronization
+/// in dedicated device-local VRAM within a single compute queue submission, with zero CPU synchronization
 /// between molecules, and verifies mathematical parity against analytical CPU references (< 1e-4 eV).
 #[test]
 fn test_scrutiny_vulkan_gpu_gddr6_batch_pipelining_parity() {
@@ -329,7 +329,7 @@ fn test_scrutiny_vulkan_gpu_gddr6_batch_pipelining_parity() {
         .expect("Failed to create GpuCoulombCalculatorFP32");
 
     let mut vram_mgr = GpuBatchVramManager::allocate(Arc::clone(&ctx), 256)
-        .expect("Failed to allocate GDDR6 VRAM manager");
+        .expect("Failed to allocate device-local VRAM manager");
 
     // Molecule 1: Water (H2O, 3 atoms)
     let water_atoms = [
@@ -392,10 +392,10 @@ fn test_scrutiny_vulkan_gpu_gddr6_batch_pipelining_parity() {
     all_atoms.extend_from_slice(&water_atoms);
     all_atoms.extend_from_slice(&methane_atoms);
 
-    // Upload both geometries to GDDR6 VRAM via DMA copy
+    // Upload both geometries to device-local VRAM via DMA copy
     vram_mgr
         .upload_batch_to_gddr6(&all_atoms, 0)
-        .expect("Failed to upload multi-geometry batch to GDDR6 VRAM");
+        .expect("Failed to upload multi-geometry batch to device-local VRAM");
 
     let mol_descriptors = [
         BatchMoleculeDescriptor {
@@ -410,10 +410,10 @@ fn test_scrutiny_vulkan_gpu_gddr6_batch_pipelining_parity() {
         },
     ];
 
-    // Dispatch pipelined batch in GDDR6 in a single hardware submission
+    // Dispatch pipelined batch in device-local VRAM in a single hardware submission
     vram_mgr
         .dispatch_batch(&calc, &mol_descriptors)
-        .expect("Failed to dispatch pipelined batch in GDDR6 VRAM");
+        .expect("Failed to dispatch pipelined batch in device-local VRAM");
 
     // Download and verify Molecule 1 (Water 3x3)
     let water_mat = vram_mgr
@@ -464,7 +464,7 @@ fn test_scrutiny_vulkan_gpu_gddr6_batch_pipelining_parity() {
     }
 
     println!(
-        "[OK] GDDR6 VRAM batch pipelining verified for 2 concurrent geometries with zero per-molecule CPU sync!"
+        "[OK] Device-local VRAM batch pipelining verified for 2 concurrent geometries with zero per-molecule CPU sync!"
     );
 }
 

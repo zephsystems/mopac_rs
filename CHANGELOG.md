@@ -5,9 +5,16 @@ All notable changes to `mopac_rs` and `mopac-py` will be documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] - 2026-12-10
+## [0.2.1] - 2026-12-21
 
 ### Added
+- **Universal GPU Layer (`Slang AOT`: CUDA PTX/NVRTC + Vulkan SPIR-V, `mopac_gpu` / `versorc-math 0.2.2`)**:
+  - Migrated all 5 chemical shaders (`coulomb`, `coulomb_fp32`, `core_repulsion`, `orbital_grid`, `density_grid`) to single-source `.slang` AOT modules compiled to `.spv` (Vulkan), `.ptx` (CUDA SM 7.5+), and `.kernel.cu` (transparent NVRTC fallback for older CUDA drivers). Preserved legacy `.comp` sources in `crates/mopac_gpu/shaders/legacy_glsl/`.
+  - Added `UniversalGpuContext`, `UniversalCoulombCalculator`, `UniversalCoulombCalculatorFP32`, `UniversalBatchDeviceMemoryManager`, `UniversalCoreRepulsionCalculator`, and `UniversalCubeEvaluator` backed by `versorc_math::gpu::universal`, plus `compute_coulomb_matrix_cpu` (`allow_cpu_fallback=False` option on `compute_coulomb_matrix_gpu`).
+  - Enabled dynamic `VK_KHR_portability_enumeration` / `VK_KHR_portability_subset` detection in `VulkanContext` for MoltenVK compatibility on macOS (FP32; not yet verified on physical macOS hardware).
+  - Updated `mopac_py` (`system_info`, `gpu_device_info`, `is_gpu_available`) and `mopac_cli` (`--monopole --gpu`) to report active backend (`CUDA` / `Vulkan`), memory tier, pinned async DMA, and all discovered devices while retaining an honest `UserWarning` when `use_gpu=True` is passed with `use_nddo=True` (CPU SIMD).
+- **Python UX & Scientific Ecosystem (`mopac_py`)**:
+  - Added chainable `Molecule` / `System`, `mopac_py.io` (`from_smiles`, `to_rdkit`, `from_pdb`, `fetch_pdb`, `from_biopython`, `from_xyz`, `from_ase`, `to_sdf`), `calculate_batch` / `optimize_batch` (Rayon across molecules, 1 thread/mol), `ml` (`MopacPotential`, `MopacEnergyFunction`, `MopacASECalculator`), `diagnostics` (`system_info`, `catalog`, `validate_protein_structure`), `viz` (`plot`, `plot_3d`, `view_3d`), `_repr_html_()`, `Ctrl+C` (`py.check_signals()`), `verbose=True` with `flush()`, `tight=True` in `optimize()`, and `mopac --tree`.
 - **Born-Oppenheimer Molecular Dynamics Engine (`mopac_core::md`)**:
   - Full canonical and microcanonical BOMD engine (`run_bomd`, `run_bomd_with_callback`, `run_bomd_with_predictor`) with Velocity-Verlet propagation, deterministic `ChaCha8Rng` Bussi–Donadio–Parrinello velocity-rescaling thermostat (`DrcEnsemble::NvtCsvr`), COM linear/angular momentum removal, and optional harmonic spherical confining wall (`SphericalWall`).
   - Extended-Lagrangian density extrapolation (`XlBomdPredictor`, `DensityExtrapolation::XlBomdK3` + McWeeny purification via `faer` GEMM) and optional equivariant local-frame neural initial-guess predictor (`LocalNeuralPredictor`, `--features ml-guess`).
@@ -17,16 +24,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Transforms pair density subblocks $(P_{AA}, P_{BB}, P_{AB})$ into the canonical $+z$ diatomic frame using $\mathrm{Cl}(3,0)$ rotors (`versorc-math`), evaluating 2-point radial derivatives and exact analytical transverse gradients via $\mathfrak{so}(3) \cong \mathrm{Cl}_2(3,0)$ commutators (`7.89e-7 kcal/(mol·Å)` max error vs 6-point numerical reference).
 - **Automatic Two-Regime SCF Solver (`faer` EVD + $O(N)$ `SP2 BCSR`)**:
   - Added `ScfOptions::sp2_crossover_orbs` (default `1500`; automatically raised to `>= 2000` when `d`-orbital atoms such as sulfur are present) and `ScfOptions::sp2_block_tol` (default `1e-8`), dispatching large gapped systems under `--features versor` to 64-byte aligned block-sparse Niklasson SP2 (`versorc_math::sp2::sp2_purify_bcsr_into`).
-  - Added persistent `ScfWorkspace::sp2_latched_off` small-gap circuit breaker preserved across `reset_for_new_geometry` MD steps and cleared on full `reset()`, preventing repeated SP2 retries on collapsed-gap globular proteins (e.g. Crambin `1CRN` COSMO reduced from `9,280.8` to `2,578.4 ms/step`).
+  - Added persistent `ScfWorkspace::sp2_latched_off` small-gap circuit breaker preserved across `reset_for_new_geometry` MD steps and cleared on full `reset()`.
 - **Synchronized Trajectory & MolViewSpec Exports (`mopac_core::export::trajectory`, `mvs`)**:
-  - Added CHARMM v24 binary `DcdWriter`, 5-column `ExtendedXyzWriter` (`Element X Y Z Q_mulliken` for OVITO), and `export_mvs_trajectory_scene` generating MolViewSpec v1.8 JSON scenes linking topology `.pdb` + `.dcd` with translucent `cartoon` polymers and `ball_and_stick` active-site focus.
-- **Benchmarks, Visual Assets & Technical Audits**:
-  - Added `tests/sp2_crossover_parity.rs`, `tests/bomd_phase1_gate.rs`, `examples/quantum_vs_gromacs_bench.rs`, visual assets in `assets/` (`oxytocin_fase3_qcharge_movie.gif`, `oxytocin_fase3_quantum_render.png`), and technical documentation `explanations/09`–`11`.
+  - Added CHARMM v24 binary `DcdWriter`, 5-column `ExtendedXyzWriter` (`Element X Y Z Q_mulliken` for OVITO), and `export_mvs_trajectory_scene` generating MolViewSpec v1.8 JSON scenes.
+
+### Corrected
+- Implemented native PM7 hydrogen bonding (`pm7.rs`) and coordination-dependent Grimme `D3-zero` and `D3-BJ` (`d3.rs`, `d3_data.rs`, `d3_c6.bin`, `dispersion.rs`). `PM6-D3H4` now uses true `D3-zero` with H4 and H-H repulsion (`S66` + `S66x8` + `L7` 601-complex parity `MAX |Δ| <= 1.63e-5 kcal/mol` vs OpenMOPAC).
+- Fixed analytical derivatives for `compute_c_triple_bond_c_correction` and `compute_nsp2_correction`, fixed Slang `lf` 64-bit literals in `coulomb.slang` and `core_repulsion.slang` (exact Vulkan vs CUDA `449.62973335` water core-repulsion parity), resolved `Mutex`+GIL deadlock paths and `FAER_EVD_SCRATCH` re-borrow panic, and added `manylinux: "2_28"` wheel builds.
+- Updated cold-start screening and DIIS for large clusters (`L7 phe.xyz` convergence) and re-measured Oxytocin BOMD with true `D3Zero + N sp2` and `versorc-math 0.2.2` (`50.91 ms/step` steady profile; `59.76 ms/step` median full `1.0 ps` / `121.40 s` wall; `NVE` vacuum drift `0.0732 meV/atom`; `NVE` `ALPB` drift `0.3868 meV/atom`).
 
 ### Changed
 - **Regularized $\mathcal{Cl}(4,1)$ COSMO Cavity & Gradients (`solvation/cavity.rs`, `solvation/cosmo.rs`)**:
-  - Added $\mathcal{Cl}(4,1)$ conformal sphere intersections (`CgaSphere64`, `CgaPoint64` under `--features versor`) and finite-area Gaussian softening $\sigma_{fk,fl}^2 = (a_{fk}+a_{fl})/(2 f_{\text{diagr}}^2)$ with exact analytical derivatives, eliminating the $1/r^3$ segment-segment singularity (reducing Alanine COSMO NVE drift $30\times$).
-- **Workspace Version Bump to `0.3.0`**: Updated `Cargo.toml`, crate manifests, `CITATION.cff`, Debian/AUR packaging metadata, `README.md`, and `RELEASE_DRAFT.md`.
+  - Added $\mathcal{Cl}(4,1)$ conformal sphere intersections (`CgaSphere64`, `CgaPoint64` under `--features versor`) and finite-area Gaussian softening $\sigma_{fk,fl}^2 = (a_{fk}+a_{fl})/(2 f_{\text{diagr}}^2)$ with exact analytical derivatives.
+- **Workspace Version Alignment to `0.2.1` (from tag `v0.2.0`) & MSRV `1.88`**: Updated `Cargo.toml`, crate manifests (eliminating workspace/homepage manifest warnings), `versorc-math` requirement to `0.2.2`, `CITATION.cff`, packaging scripts, `README.md`, and `RELEASE_DRAFT.md`.
 
 ## [0.2.0] - 2026-11-18
 
@@ -73,10 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Universal HPC GPU Memory Architecture (`mopac_gpu::context`, `coulomb_fp32`)**:
-  - Introduced `GpuMemoryArchitecture` and `GpuMemoryInfo` for hardware introspection across discrete VRAM (GDDR6/HBM), unified memory (UMA / Grace Hopper / APU), and PCIe Resizable BAR (ReBAR).
+  - Introduced `GpuMemoryArchitecture` and `GpuMemoryInfo` for hardware introspection across discrete VRAM (HBM/dedicated VRAM), unified memory (UMA / APU / SoC), and PCIe Resizable BAR (ReBAR).
   - Implemented dynamic memory tier scoring (`find_optimal_device_memory_type`, `find_optimal_staging_memory_type`) with cached lookup.
   - Implemented zero-copy direct host mapping for UMA and ReBAR architectures, bypassing PCIe DMA staging overhead.
-  - Generalized batch manager to `GpuBatchDeviceMemoryManager` while retaining full backward compatibility aliases for GDDR6 callers.
+  - Generalized batch manager to `GpuBatchDeviceMemoryManager` while retaining full backward compatibility aliases for dedicated VRAM callers.
 - **PM6 Molecular-Mechanics Additive Corrections (`nsp2`)**:
   - Implemented canonical OpenMOPAC `nsp2_correction` and `nsp2_atom_correction` (`set_up_dentate.F90`, `compfg.F90`) for trigonal planar $sp^2$ nitrogen centers with $<2$ hydrogen substituents.
   - Resolves systematic $+0.500\text{ kcal/mol}$ discrepancy on nitro/nitrate compounds ($\text{CH}_3\text{NO}_2$, $\text{CH}_3\text{NO}_3$, $\text{C}_2\text{H}_5\text{NO}_3$, $\text{FNO}_3$) and $+0.980\text{ kcal/mol}$ on $\text{N}_2\text{O}_5$, reaching $<0.001\text{ kcal/mol}$ parity with OpenMOPAC v23.2.5.
@@ -188,7 +198,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Bidirectional bridges with RDKit (`from_rdkit`) and ASE (`from_ase`, `MopacASECalculator`).
   - Multi-model animated trajectories (`export_trajectory_xyz`) and MDL Molfile / SDF V2000 serializer with Mayer bond orders.
 - **Automated CI & Packaging**:
-  - Multi-platform wheel builds for Linux (x86_64), Windows (x64), and macOS (Apple Silicon aarch64 & Intel x86_64) with PyPI Trusted Publishing (OIDC).
+  - Multi-platform wheel builds for Linux (x86_64), Windows (x64), and macOS (aarch64 & x86_64) with PyPI Trusted Publishing (OIDC).
   - Graceful degradation for Vulkan GPU compute tests in headless environments without physical Float64 hardware.
 
 ### Fixed

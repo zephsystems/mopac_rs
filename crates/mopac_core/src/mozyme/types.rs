@@ -133,18 +133,24 @@ pub struct LewisStructure {
 pub struct MozymeOptions {
     /// Maximum number of macro-SCF iterations (default: 200)
     pub max_iter: usize,
-    /// Maximum number of 2x2 Jacobi rotation sweeps per macro-iteration (default: 50)
+    /// Maximum number of 2x2 Jacobi rotation sweeps per macro-iteration (default: 5)
     pub max_jacobi_sweeps: usize,
-    /// Electronic energy convergence threshold in eV (default: 1.0e-7)
+    /// Electronic energy convergence threshold in eV (default: 1.0e-6)
     pub energy_tol: f64,
     /// Maximum off-diagonal Fock matrix element threshold in eV: max |F_ia| (default: 1.0e-4)
     pub jacobi_tol: f64,
     /// Inter-orbital interaction distance cutoff in Angstroms (default: 8.5)
     pub cutoff_distance: f64,
-    /// Rotation angle damping factor (default: 1.0)
+    /// Rotation angle damping factor (default: 0.8)
     pub damping: f64,
     /// Print debug convergence information
     pub verbose: bool,
+    /// Net molecular charge in elementary charge units (default: 0)
+    pub charge: i32,
+    /// Optional classical QM/MM external point charges
+    pub external_charges: Option<Vec<crate::hamiltonian::external_charges::ExternalCharge>>,
+    /// Optional bounded Rayon worker thread count (`None` = ambient pool)
+    pub n_threads: Option<usize>,
 }
 
 impl Default for MozymeOptions {
@@ -157,6 +163,9 @@ impl Default for MozymeOptions {
             cutoff_distance: 8.5,
             damping: 0.8,
             verbose: false,
+            charge: 0,
+            external_charges: None,
+            n_threads: None,
         }
     }
 }

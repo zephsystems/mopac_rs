@@ -591,6 +591,25 @@ pub fn compute_cartesian_gradients_with_solvation(
     cosmo: Option<&crate::solvation::CosmoState>,
     gbsa: Option<&crate::solvation::GbsaState>,
 ) {
+    compute_cartesian_gradients_with_environment(
+        batch, model, density, ws, gradients, use_nddo, cosmo, gbsa, None,
+    );
+}
+
+/// Compute Cartesian nuclear energy gradients $\nabla E$ in **eV / Å** with optional solvation
+/// and optional QM/MM external point charges (`external_charges`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_cartesian_gradients_with_environment(
+    batch: &mut MolecularBatch,
+    model: &dyn ParameterModel,
+    density: &AlignedMatrix<f64>,
+    ws: &mut GradientWorkspace,
+    gradients: &mut [[f64; 3]],
+    use_nddo: bool,
+    cosmo: Option<&crate::solvation::CosmoState>,
+    gbsa: Option<&crate::solvation::GbsaState>,
+    external_charges: Option<&[crate::hamiltonian::external_charges::ExternalCharge]>,
+) {
     compute_cartesian_gradients_with_options(batch, model, density, ws, gradients, use_nddo);
 
     if let Some(cs) = cosmo {
@@ -600,8 +619,50 @@ pub fn compute_cartesian_gradients_with_solvation(
         gs.compute_dielectric_gradients(batch, density, gradients);
     }
 
-    if cosmo.is_some() || gbsa.is_some() {
+    let has_ext = external_charges.is_some_and(|e| !e.is_empty());
+    if let Some(ext) = external_charges
+        && !ext.is_empty()
+    {
+        crate::hamiltonian::external_charges::compute_external_charges_gradients(
+            batch, density, model, ext, gradients,
+        );
+    }
+
+    // Do not subtract net COM force when external classical charges exert forces on the QM region.
+    if !has_ext && (cosmo.is_some() || gbsa.is_some()) {
         project_translational_drift(gradients);
+    }
+}
+
+/// Compute Cartesian nuclear energy gradients $\nabla E$ in **eV / Å** for open-shell UHF wavefunctions
+/// with optional QM/MM external point charges (`external_charges`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_cartesian_gradients_uhf_with_environment(
+    batch: &mut MolecularBatch,
+    model: &dyn ParameterModel,
+    density_a: &AlignedMatrix<f64>,
+    density_b: &AlignedMatrix<f64>,
+    ws: &mut GradientWorkspace,
+    gradients: &mut [[f64; 3]],
+    use_nddo: bool,
+    external_charges: Option<&[crate::hamiltonian::external_charges::ExternalCharge]>,
+) {
+    compute_cartesian_gradients_uhf(batch, model, density_a, density_b, ws, gradients, use_nddo);
+    if let Some(ext) = external_charges
+        && !ext.is_empty()
+    {
+        let norbs = batch.norbs;
+        let mut density_tot = AlignedMatrix::zeroed(norbs, norbs);
+        for idx in 0..density_tot.data.len() {
+            density_tot.data[idx] = density_a.data[idx] + density_b.data[idx];
+        }
+        crate::hamiltonian::external_charges::compute_external_charges_gradients(
+            batch,
+            &density_tot,
+            model,
+            ext,
+            gradients,
+        );
     }
 }
 

@@ -4,9 +4,9 @@
 //! Licensed under the Apache License, Version 2.0 (the "License").
 
 use crate::types::{MolecularBatch, ScfWorkspace};
+use faer::Accum;
 use faer::linalg::matmul::matmul;
 use faer::mat::{MatMut, MatRef};
-use faer::{Accum, Par};
 
 /// Strategy for SCF density-matrix initial guess propagation across BOMD time steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +91,7 @@ pub fn mcweeny_purify_into(p: &[f64], n: usize, p2: &mut [f64], p3: &mut [f64], 
             }
         }
     } else {
-        let par = if n >= 64 { Par::rayon(0) } else { Par::Seq };
+        let par = crate::threading::faer_par(n, 64);
         // Row-major A viewed as column-major is A^T.
         // Therefore C_cm = B_cm * A_cm computes C^T = B^T A^T = (A B)^T,
         // which in row-major storage is identically C = A * B.

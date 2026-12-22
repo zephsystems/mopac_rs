@@ -1,8 +1,8 @@
 //! High-Throughput FP32 GPU-Accelerated Dewar-Klopman Coulomb Repulsion Engine.
 //!
 //! Evaluates the NxN pairwise Coulomb repulsion matrix on Vulkan compute cores in FP32,
-//! unlocking the peak 18 TFLOPS capability of consumer NVIDIA Ada Lovelace / Ampere GPUs
-//! and utilizing dedicated GDDR6 device-local VRAM for molecular batching.
+//! leveraging discrete or integrated GPU compute throughput
+//! and dedicated device-local VRAM/HBM for molecular batching.
 
 use crate::context::{VulkanContext, VulkanError};
 use ash::vk;
@@ -49,11 +49,43 @@ impl AtomGpuFP32 {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-struct PushConstantsFP32 {
-    num_atoms: u32,
-    batch_offset: u32,
-    ev_angstrom_factor: f32,
-    matrix_offset: u32,
+pub(crate) struct PushConstantsFP32 {
+    pub num_atoms: u32,
+    pub batch_offset: u32,
+    pub ev_angstrom_factor: f32,
+    pub matrix_offset: u32,
+}
+
+#[cfg(feature = "cuda")]
+mod cuda_traits {
+    use super::{AtomGpuFP32, PushConstantsFP32};
+    use versorc_math::gpu::universal::cuda::{DeviceRepr, ValidAsZeroBits};
+    unsafe impl DeviceRepr for AtomGpuFP32 {}
+    unsafe impl ValidAsZeroBits for AtomGpuFP32 {}
+    unsafe impl DeviceRepr for PushConstantsFP32 {}
+}
+
+pub(crate) fn prepare_atoms_fp32(
+    batch: &MolecularBatch,
+    model: &dyn ParameterModel,
+) -> Vec<AtomGpuFP32> {
+    let n = batch.natoms;
+    let mut atoms = Vec::with_capacity(n);
+    for i in 0..n {
+        let z = batch.atomic_numbers[i];
+        let param = model
+            .get_element(z)
+            .expect("Unsupported atomic element in batch");
+        let pocord = model.get_pocord(z) as f32;
+        atoms.push(AtomGpuFP32::from_element_params(
+            batch.x[i] as f32,
+            batch.y[i] as f32,
+            batch.z[i] as f32,
+            param.gss as f32,
+            pocord,
+        ));
+    }
+    atoms
 }
 
 /// Vulkan FP32 compute pipeline for high-throughput evaluation of Coulomb repulsion matrices.
@@ -138,6 +170,9 @@ impl GpuCoulombCalculatorFP32 {
         atoms: &[AtomGpuFP32],
     ) -> Result<AlignedMatrix<f32>, VulkanError> {
         let n = atoms.len();
+        if n == 0 {
+            return Ok(AlignedMatrix::zeroed(0, 0));
+        }
         let atom_buf_size = std::mem::size_of_val(atoms) as u64;
         let out_buf_size = (n * n * std::mem::size_of::<f32>()) as u64;
         let device = &self.ctx.device;
@@ -302,22 +337,7 @@ impl GpuCoulombCalculatorFP32 {
         batch: &MolecularBatch,
         model: &dyn ParameterModel,
     ) -> Result<AlignedMatrix<f32>, VulkanError> {
-        let n = batch.natoms;
-        let mut atoms = Vec::with_capacity(n);
-        for i in 0..n {
-            let z = batch.atomic_numbers[i];
-            let param = model
-                .get_element(z)
-                .expect("Unsupported atomic element in batch");
-            let pocord = model.get_pocord(z) as f32;
-            atoms.push(AtomGpuFP32::from_element_params(
-                batch.x[i] as f32,
-                batch.y[i] as f32,
-                batch.z[i] as f32,
-                param.gss as f32,
-                pocord,
-            ));
-        }
+        let atoms = prepare_atoms_fp32(batch, model);
         self.compute_pairwise(&atoms)
     }
 
@@ -579,7 +599,7 @@ impl Drop for GpuCoulombCalculatorFP32 {
     }
 }
 
-/// Descriptor for a single molecular geometry within a contiguous GDDR6 VRAM batch.
+/// Descriptor for a single molecular geometry within a contiguous device-local VRAM batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatchMoleculeDescriptor {
     /// Offset in atoms within the VRAM atom buffer.
@@ -590,11 +610,11 @@ pub struct BatchMoleculeDescriptor {
     pub matrix_offset: u32,
 }
 
-/// Dedicated Universal Device-Local Memory & Batch Manager (HBM / UMA / GDDR).
+/// Dedicated Universal Device-Local Memory & Batch Manager (HBM / UMA / VRAM).
 ///
 /// Stores multiple molecular systems or large coordinate sets directly in high-speed
-/// device memory (HBM3/HBM3e in HPC datacenter GPUs, Unified LPDDR5X in APUs/SoCs,
-/// or GDDR6/GDDR6X in desktop workstations), bypassing per-iteration PCIe bus transfers.
+/// device memory (HBM in datacenter GPUs, unified LPDDR5X in APUs/SoCs,
+/// or discrete VRAM in desktop workstations), bypassing per-iteration PCIe bus transfers.
 ///
 /// Automatically enables zero-copy direct memory writes when PCIe Resizable BAR (ReBAR / SAM)
 /// or Unified Memory Architecture (UMA) is detected on the platform.
@@ -622,8 +642,8 @@ impl GpuBatchVramManager {
     /// Allocate dedicated device-local VRAM/HBM buffers for storing up to `vram_capacity_atoms`.
     ///
     /// Automatically interrogates the hardware architecture: if direct host-accessible
-    /// device memory is supported (e.g. PCIe ReBAR or Grace Hopper/Apple UMA), direct mapping
-    /// is established for true zero-copy uploads.
+    /// device memory is supported (e.g. PCIe ReBAR or unified memory architecture), direct mapping
+    /// is established for zero-copy uploads.
     pub fn allocate(
         ctx: Arc<VulkanContext>,
         vram_capacity_atoms: usize,
@@ -754,6 +774,9 @@ impl GpuBatchVramManager {
         vram_offset_atoms: usize,
     ) -> Result<(), VulkanError> {
         let count = atoms.len();
+        if count == 0 {
+            return Ok(());
+        }
         assert!(vram_offset_atoms + count <= self.vram_capacity_atoms);
 
         // Fast Path: Direct Zero-Copy write on Resizable BAR (ReBAR) or Unified Memory (UMA)
@@ -821,7 +844,7 @@ impl GpuBatchVramManager {
         self.upload_batch_to_device(atoms, vram_offset_atoms)
     }
 
-    /// Executes the FP32 compute shader on multiple molecular geometries in GDDR6 VRAM in a single dispatch batch,
+    /// Executes the FP32 compute shader on multiple molecular geometries in device-local VRAM in a single dispatch batch,
     /// with ZERO per-molecule CPU synchronization or bus transfers.
     pub fn dispatch_batch(
         &self,
@@ -831,10 +854,30 @@ impl GpuBatchVramManager {
         if molecules.is_empty() {
             return Ok(());
         }
+        let max_matrix_elems = self.vram_capacity_atoms * self.vram_capacity_atoms;
+        for mol in molecules {
+            let a_end = (mol.atom_offset as usize).checked_add(mol.num_atoms as usize);
+            assert!(
+                a_end.is_some_and(|e| e <= self.vram_capacity_atoms),
+                "Batch molecule atom range {}..+{} exceeds VRAM capacity {}",
+                mol.atom_offset,
+                mol.num_atoms,
+                self.vram_capacity_atoms
+            );
+            let m_elems = (mol.num_atoms as usize).checked_mul(mol.num_atoms as usize);
+            let m_end = m_elems.and_then(|cnt| (mol.matrix_offset as usize).checked_add(cnt));
+            assert!(
+                m_end.is_some_and(|e| e <= max_matrix_elems),
+                "Batch molecule matrix range {}..+({}^2) exceeds VRAM capacity {}",
+                mol.matrix_offset,
+                mol.num_atoms,
+                max_matrix_elems
+            );
+        }
 
         let device = &self.ctx.device;
 
-        // 1. Create a transient descriptor pool and descriptor set binding the GDDR6 buffers
+        // 1. Create a transient descriptor pool and descriptor set binding the device-local buffers
         let pool_size = vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(2);
@@ -946,7 +989,21 @@ impl GpuBatchVramManager {
         matrix_offset: u32,
         num_atoms: usize,
     ) -> Result<AlignedMatrix<f32>, VulkanError> {
+        if num_atoms == 0 {
+            return Ok(AlignedMatrix::zeroed(0, 0));
+        }
         let n = num_atoms;
+        let max_matrix_elems = self.vram_capacity_atoms * self.vram_capacity_atoms;
+        let end = (matrix_offset as usize)
+            .checked_add(n.checked_mul(n).expect("matrix element count overflow"))
+            .expect("matrix offset overflow");
+        assert!(
+            end <= max_matrix_elems,
+            "Requested download {}..{} exceeds VRAM matrix capacity {}",
+            matrix_offset,
+            end,
+            max_matrix_elems
+        );
         let byte_size = (n * n * std::mem::size_of::<f32>()) as u64;
         let src_offset = (matrix_offset as u64) * (std::mem::size_of::<f32>() as u64);
 

@@ -6,6 +6,9 @@
 
 use crate::fock::fock_builder::{build_fock_spin, build_fock_uhf_with_plan};
 use crate::hamiltonian::build_hcore;
+use crate::hamiltonian::external_charges::{
+    ExternalCharge, apply_external_charges_to_hcore, compute_external_charges_core_energy,
+};
 use crate::integrals::core_repulsion::compute_total_core_repulsion;
 use crate::parameters::ParameterModel;
 use crate::scf::density::{
@@ -14,7 +17,9 @@ use crate::scf::density::{
 };
 use crate::scf::diis::DiisWorkspace;
 use crate::scf::eigensolver::diagonalize_symmetric_with_work;
-use crate::types::{AlignedMatrix, AlignedVec64, MolecularBatch};
+use crate::types::{
+    AlignedMatrix, AlignedVec64, IterationControl, IterationProgress, MolecularBatch,
+};
 
 /// Summary result of a completed Unrestricted Hartree-Fock (UHF) calculation.
 #[derive(Debug, Clone, PartialEq)]
@@ -129,7 +134,27 @@ pub fn run_uhf_scf_with_options(
     ws: &mut UhfWorkspace,
     options: &UhfOptions,
 ) -> UhfResult {
+    run_uhf_scf_with_options_and_callback::<fn(IterationProgress) -> IterationControl>(
+        batch, model, ws, options, None, None,
+    )
+    .0
+}
+
+/// Run an Unrestricted Hartree-Fock (UHF) SCF calculation with optional external QM/MM point charges
+/// and an optional per-iteration progress/cancellation callback. Returns `(UhfResult, aborted)`.
+pub fn run_uhf_scf_with_options_and_callback<F>(
+    batch: &MolecularBatch,
+    model: &dyn ParameterModel,
+    ws: &mut UhfWorkspace,
+    options: &UhfOptions,
+    external_charges: Option<&[ExternalCharge]>,
+    mut callback: Option<&mut F>,
+) -> (UhfResult, bool)
+where
+    F: FnMut(IterationProgress) -> IterationControl,
+{
     assert_eq!(ws.norbs, batch.norbs);
+    let t_start = std::time::Instant::now();
 
     // 1. Calculate total valence electrons
     let mut total_core_charge = 0.0;
@@ -207,6 +232,12 @@ pub fn run_uhf_scf_with_options(
     if let Some(ref cs) = cosmo_state {
         cs.apply_nuclear_reaction_field_to_hcore(&mut ws.h_core);
     }
+    if let Some(ext) = external_charges
+        && !ext.is_empty()
+    {
+        apply_external_charges_to_hcore(batch, model, ext, &mut ws.h_core);
+        enuc += compute_external_charges_core_energy(batch, model, ext);
+    }
 
     // 4. Initial guess: diagonalize H_core unless warm-starting from prior converged spin densities
     let has_warm_density =
@@ -252,6 +283,7 @@ pub fn run_uhf_scf_with_options(
 
     let mut prev_energy = 0.0f64;
     let mut converged = false;
+    let mut aborted = false;
     let mut iters_done = 0;
     let mut last_diel_ev: Option<f64> = None;
     let mut final_e_elec = 0.0f64;
@@ -363,6 +395,30 @@ pub fn run_uhf_scf_with_options(
             for idx in 0..ws.density_tot.data.len() {
                 ws.density_tot.data[idx] = ws.density_a.data[idx] + ws.density_b.data[idx];
             }
+            if let Some(cb) = callback.as_deref_mut()
+                && cb(IterationProgress {
+                    iteration: iter,
+                    total_energy_ev: e_total,
+                    delta_e_ev: delta_e,
+                    residual: delta_p,
+                    elapsed_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                }) == IterationControl::Abort
+            {
+                aborted = true;
+            }
+            break;
+        }
+
+        if let Some(cb) = callback.as_deref_mut()
+            && cb(IterationProgress {
+                iteration: iter,
+                total_energy_ev: e_total,
+                delta_e_ev: delta_e,
+                residual: delta_p,
+                elapsed_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+            }) == IterationControl::Abort
+        {
+            aborted = true;
             break;
         }
 
@@ -418,19 +474,22 @@ pub fn run_uhf_scf_with_options(
 
     let s_squared = compute_uhf_s_squared(&ws.density_a, &ws.density_b, n_alpha, n_beta);
 
-    UhfResult {
-        converged,
-        iterations: iters_done,
-        total_energy_ev: final_e_elec + enuc,
-        electronic_energy_ev: final_e_elec,
-        nuclear_repulsion_ev: enuc,
-        homo_a_energy_ev: homo_a,
-        lumo_a_energy_ev: lumo_a,
-        homo_b_energy_ev: homo_b,
-        lumo_b_energy_ev: lumo_b,
-        s_squared,
-        n_alpha,
-        n_beta,
-        dielectric_energy_ev: last_diel_ev,
-    }
+    (
+        UhfResult {
+            converged,
+            iterations: iters_done,
+            total_energy_ev: final_e_elec + enuc,
+            electronic_energy_ev: final_e_elec,
+            nuclear_repulsion_ev: enuc,
+            homo_a_energy_ev: homo_a,
+            lumo_a_energy_ev: lumo_a,
+            homo_b_energy_ev: homo_b,
+            lumo_b_energy_ev: lumo_b,
+            s_squared,
+            n_alpha,
+            n_beta,
+            dielectric_energy_ev: last_diel_ev,
+        },
+        aborted,
+    )
 }
